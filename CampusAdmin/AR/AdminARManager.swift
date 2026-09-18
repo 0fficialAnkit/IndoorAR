@@ -7,12 +7,14 @@ import UIKit
 import SwiftUI
 import RealityKit
 import Foundation
+import QuartzCore
 
 // MARK: - Admin Mode
 
 enum AdminMode: String, CaseIterable {
     case place = "Place"
     case connect = "Connect"
+    case recordPath = "Walk"
 }
 
 // MARK: - Admin AR Manager
@@ -57,10 +59,44 @@ class AdminARManager: NSObject {
     var selectedType: WaypointType = .location
     var nextLabel: String = ""
 
+    // MARK: - Automation
+
+    /// When true, any reference image seen for the first time in the current zone
+    /// is recorded automatically (no need to tap "Rec Image" per marker). Markers
+    /// already recorded fall through to drift correction as before.
+    var autoRecordMarkers = true
+
+    /// When true, the world map is saved automatically once mapping quality first
+    /// reaches "Mapped" (throttled by `autoSaveMinInterval`) and when the app
+    /// backgrounds — so the operator can't lose a scan by forgetting to tap Save.
+    var autoSaveEnabled = true
+
+    @ObservationIgnored private var lastAutoSaveTime: TimeInterval = 0
+    @ObservationIgnored private let autoSaveMinInterval: TimeInterval = 20
+
+    // MARK: - Path Recording (breadcrumb walk mode)
+
+    /// True while the operator is walking a route and the app is auto-dropping
+    /// connected anchor waypoints along the floor beneath the device.
+    var isRecordingPath = false
+
+    /// Number of breadcrumbs dropped in the current recording run (for live UI).
+    var breadcrumbCount = 0
+
+    /// The waypoint the next breadcrumb connects back to (the tail of the path).
+    @ObservationIgnored private var breadcrumbTailID: UUID?
+    /// Authored-frame position of the tail — the gate for "have we moved enough".
+    @ObservationIgnored private var breadcrumbTailPos: SIMD3<Float>?
+
+    /// Minimum distance (m) to travel from the tail before dropping the next anchor.
+    private let breadcrumbSpacing: Float = 1.5
+    /// A candidate drop within this distance (m) of an existing waypoint snaps to
+    /// it instead — closing loops and joining crossing corridors automatically.
+    private let breadcrumbSnapDistance: Float = 1.0
+
     // MARK: - Edge Creation State
 
     var edgeStartID: UUID?
-    private var highlightAnchor: AnchorEntity?
 
     // MARK: - Computed
 
@@ -107,6 +143,10 @@ class AdminARManager: NSObject {
         session.onImageAnchorDetected = { [weak self] imageName, transform in
             self?.handleImageAnchorDetected(imageName: imageName, transform: transform)
         }
+
+        session.onMappedReached = { [weak self] in
+            self?.autoSaveWorldMapIfNeeded()
+        }
     }
 
     // MARK: - Tap Handling
@@ -123,11 +163,17 @@ class AdminARManager: NSObject {
             return
         }
 
+        let authoredPos = session.inverseTransform(worldPos)
+
         switch mode {
         case .place:
-            handlePlaceTap(at: worldPos)
+            handlePlaceTap(at: authoredPos)
         case .connect:
-            handleEdgeTap(at: worldPos)
+            handleEdgeTap(at: authoredPos)
+        case .recordPath:
+            session.status = isRecordingPath
+                ? "Recording — just walk the route"
+                : "Tap Start Walking to record a path"
         }
     }
 
@@ -146,15 +192,10 @@ class AdminARManager: NSObject {
             label = "A\(graph.anchorWaypoints.count + 1)"
         }
 
-        // Tap position is in the live AR frame; stored waypoints live in the
-        // authored frame. Apply the inverse correction so rendering (which
-        // re-applies it) puts the orb exactly where tapped, including under
-        // any active rotation correction.
-        let authoredPos = session.inverseTransform(worldPos)
         let waypoint = Waypoint(
             type: selectedType,
             label: label,
-            position: authoredPos,
+            position: worldPos,
             zoneID: currentZone?.id
         )
 
@@ -186,7 +227,7 @@ class AdminARManager: NSObject {
 
             graph.addEdge(from: startID, to: nearest.id)
             saveGraph()
-            pathRenderer.renderEdges(graph: graph, correctionTransform: session.correctionTransform)
+            pathRenderer.renderEdges(graph: graph)
             clearHighlight()
 
             let fromLabel = graph.getWaypoint(byID: startID)?.label ?? "?"
@@ -203,31 +244,30 @@ class AdminARManager: NSObject {
     // MARK: - Nearest Waypoint
 
     func findNearestWaypoint(to position: SIMD3<Float>, maxDistance: Float = 0.5) -> Waypoint? {
-        // `position` is in the live AR frame; waypoints are in the authored frame.
-        let authored = session.inverseTransform(position)
-        return graph.waypoints
-            .filter { simd_distance($0.simdPosition, authored) <= maxDistance }
-            .min(by: { simd_distance($0.simdPosition, authored) < simd_distance($1.simdPosition, authored) })
+        graph.waypoints
+            .filter { simd_distance($0.simdPosition, position) <= maxDistance }
+            .min(by: { simd_distance($0.simdPosition, position) < simd_distance($1.simdPosition, position) })
     }
 
-    // MARK: - Highlight
+    private var highlightEntity: Entity?
 
     private func highlightWaypoint(_ waypoint: Waypoint) {
         clearHighlight()
-        let anchor = AnchorEntity(world: session.transform(waypoint.simdPosition))
+        let highlight = Entity()
+        highlight.position = waypoint.simdPosition
         let ring = ModelEntity(
             mesh: .generateSphere(radius: 0.08),
             materials: [SimpleMaterial(color: .systemGreen.withAlphaComponent(0.3), isMetallic: false)]
         )
-        anchor.addChild(ring)
-        session.arView.scene.addAnchor(anchor)
-        highlightAnchor = anchor
+        highlight.addChild(ring)
+        session.getOrCreateWaypointRoot().addChild(highlight)
+        highlightEntity = highlight
     }
 
     private func clearHighlight() {
-        if let anchor = highlightAnchor {
-            session.arView.scene.removeAnchor(anchor)
-            highlightAnchor = nil
+        if let highlight = highlightEntity {
+            highlight.removeFromParent()
+            highlightEntity = nil
         }
     }
 
@@ -242,7 +282,7 @@ class AdminARManager: NSObject {
     func removeEdge(_ edgeID: UUID) {
         graph.removeEdge(edgeID)
         saveGraph()
-        pathRenderer.renderEdges(graph: graph, correctionTransform: session.correctionTransform)
+        pathRenderer.renderEdges(graph: graph)
     }
 
     // MARK: - Marker Management
@@ -252,7 +292,7 @@ class AdminARManager: NSObject {
         for wp in graph.waypoints {
             session.placeWaypointMarker(for: wp)
         }
-        pathRenderer.renderEdges(graph: graph, correctionTransform: session.correctionTransform)
+        pathRenderer.renderEdges(graph: graph)
         session.status = "Restored \(graph.waypoints.count) waypoints"
     }
 
@@ -280,6 +320,108 @@ class AdminARManager: NSObject {
         guard let last = graph.waypoints.last else { return }
         removeWaypoint(last.id)
         session.status = "Removed last waypoint"
+    }
+
+    // MARK: - Path Recording
+
+    /// Begins breadcrumb recording. The operator walks the route; `recordBreadcrumbTick`
+    /// (driven by camera-position updates) drops connected anchors along the way.
+    func startPathRecording() {
+        guard currentZone != nil else {
+            session.status = "Create a zone first"
+            return
+        }
+        guard session.isReady else {
+            session.status = "Wait for tracking before walking"
+            return
+        }
+        mode = .recordPath
+        isRecordingPath = true
+        breadcrumbCount = 0
+        breadcrumbTailID = nil
+        breadcrumbTailPos = nil
+        session.status = "Recording path — walk slowly along the route"
+    }
+
+    func stopPathRecording() {
+        guard isRecordingPath else { return }
+        isRecordingPath = false
+        breadcrumbTailID = nil
+        breadcrumbTailPos = nil
+        saveGraph()
+        session.status = "Path recorded — \(breadcrumbCount) anchor\(breadcrumbCount == 1 ? "" : "s") added"
+    }
+
+    /// Called on each camera-position update while recording. Drops a new anchor
+    /// (auto-connected to the previous one) once the device has moved
+    /// `breadcrumbSpacing` metres, or snaps to a nearby existing waypoint to close
+    /// loops and join crossing corridors.
+    func recordBreadcrumbTick() {
+        guard isRecordingPath, session.isReady, currentZone != nil else { return }
+        guard let liveFloor = session.floorPointBelowCamera() else { return }
+        let pos = session.inverseTransform(liveFloor)
+
+        // Seed the tail on the first tick: reuse a nearby waypoint if one exists so
+        // the new path joins the existing graph, otherwise start a fresh anchor.
+        guard let tailID = breadcrumbTailID, let tailPos = breadcrumbTailPos else {
+            if let existing = findNearestWaypoint(to: pos, maxDistance: breadcrumbSnapDistance) {
+                breadcrumbTailID = existing.id
+                breadcrumbTailPos = existing.simdPosition
+            } else {
+                let wp = dropBreadcrumb(at: pos)
+                breadcrumbTailID = wp.id
+                breadcrumbTailPos = wp.simdPosition
+            }
+            return
+        }
+
+        // Wait until we've travelled far enough from the current tail.
+        guard simd_distance(pos, tailPos) >= breadcrumbSpacing else { return }
+
+        // Loop closure / junction: snap to an existing waypoint (other than the tail).
+        if let existing = nearestWaypoint(excluding: tailID, to: pos, maxDistance: breadcrumbSnapDistance) {
+            connectBreadcrumb(from: tailID, to: existing.id)
+            breadcrumbTailID = existing.id
+            breadcrumbTailPos = existing.simdPosition
+            return
+        }
+
+        // Otherwise drop a fresh anchor and chain it to the tail.
+        let wp = dropBreadcrumb(at: pos)
+        connectBreadcrumb(from: tailID, to: wp.id)
+        breadcrumbTailID = wp.id
+        breadcrumbTailPos = wp.simdPosition
+    }
+
+    /// Creates and renders an anchor waypoint at an authored-frame floor position.
+    @discardableResult
+    private func dropBreadcrumb(at authoredPos: SIMD3<Float>) -> Waypoint {
+        let wp = Waypoint(
+            type: .anchor,
+            label: "A\(graph.anchorWaypoints.count + 1)",
+            position: authoredPos,
+            zoneID: currentZone?.id
+        )
+        graph.addWaypoint(wp)
+        session.placeWaypointMarker(for: wp)
+        breadcrumbCount += 1
+        saveGraph()
+        session.status = "Path: \(breadcrumbCount) anchor\(breadcrumbCount == 1 ? "" : "s") dropped"
+        return wp
+    }
+
+    private func connectBreadcrumb(from: UUID, to: UUID) {
+        guard from != to, !graph.hasEdge(between: from, and: to) else { return }
+        graph.addEdge(from: from, to: to)
+        saveGraph()
+        pathRenderer.renderEdges(graph: graph)
+    }
+
+    /// Nearest waypoint to `position` within `maxDistance`, excluding one id.
+    private func nearestWaypoint(excluding excludeID: UUID, to position: SIMD3<Float>, maxDistance: Float) -> Waypoint? {
+        graph.waypoints
+            .filter { $0.id != excludeID && simd_distance($0.simdPosition, position) <= maxDistance }
+            .min(by: { simd_distance($0.simdPosition, position) < simd_distance($1.simdPosition, position) })
     }
 
     // MARK: - Zone Management
@@ -314,6 +456,7 @@ class AdminARManager: NSObject {
         // Switch
         currentZone = zone
         session.activeZoneID = zone.id
+        session.skipWorldMap = (zone.localizationMode == .imageAnchorOnly)
         
         let zoneID = zone.id
         let graphURL = session.graphURL
@@ -336,10 +479,11 @@ class AdminARManager: NSObject {
                 self.graph = loadedGraph
                 self.session.status = "Zone: \(zone.name)"
                 
-                // Only restart the session if the zone has a saved world map to relocalize from.
+                // Only restart the session if the zone has a saved world map to relocalize from,
+                // OR if it's an image-anchor-only zone (which skips the world map).
                 // Unnecessary restarts tear down and rebuild the camera pipeline, which can
                 // exhaust GPU/camera resources on some devices.
-                if hasWorldMap {
+                if hasWorldMap || self.session.skipWorldMap {
                     self.session.runSession()
                 }
             }
@@ -397,55 +541,69 @@ class AdminARManager: NSObject {
 
     // MARK: - Image Recording
 
-    private func handleImageAnchorDetected(imageName: String, transform liveTransform: simd_float4x4) {
-        if isRecordingImage, let zone = currentZone {
+    private func handleImageAnchorDetected(imageName: String, transform: simd_float4x4) {
+        guard let zone = currentZone else { return }
+
+        // Explicit manual capture always wins.
+        if isRecordingImage {
             isRecordingImage = false
-
-            // Link image name to zone in manifest
-            zoneManifest.addImageName(imageName, toZone: zone.id)
-            saveManifest()
-            currentZone = zoneManifest.zone(byID: zone.id)
-
-            // Record the image's full pose in the authored frame so future
-            // detections can recover both translation and yaw drift. Pulling
-            // the live transform back through the inverse correction keeps the
-            // recorded pose in the canonical authored coordinate system even
-            // when a correction is already active at record time.
-            let invCorrection = session.correctionTransform.inverse
-            let authoredTransform = invCorrection * liveTransform
-            let record = ImageAnchorRecord(imageName: imageName, transform: authoredTransform)
-            graph.addImageAnchorRecord(record)
-            saveGraph()
-
-            let p = record.simdPosition
-            session.status = "Recorded image '\(imageName)' at (\(String(format: "%.2f, %.2f, %.2f", p.x, p.y, p.z)))"
+            let record = recordImageAnchor(imageName: imageName, transform: transform, zone: zone)
+            session.status = "Recorded image '\(imageName)' at (\(String(format: "%.2f, %.2f, %.2f", record.x, record.y, record.z)))"
             return
         }
 
-        // Not recording — recompute the blended SE(3) correction from every
-        // recently-observed anchor that we have a record for.
-        applyCorrectionFromImageAnchor(imageName: imageName, transform: liveTransform)
+        // Auto-record: the first time a marker is seen in this zone, register it
+        // automatically so the operator doesn't have to tap "Rec Image" for each
+        // one. Markers already recorded fall through to drift correction below.
+        if autoRecordMarkers, graph.imageAnchorRecord(named: imageName) == nil {
+            _ = recordImageAnchor(imageName: imageName, transform: transform, zone: zone)
+            session.status = "Auto-recorded marker '\(imageName)' (\(graph.imageAnchorRecords.count) total)"
+            return
+        }
+
+        applyCorrectionFromImageAnchor(imageName: imageName, transform: transform)
     }
 
-    /// Recomputes `session.correctionTransform` by blending the SE(3) candidate
-    /// from every recently-observed anchor with a recorded authored pose, then
-    /// re-renders markers and edges if the result is meaningfully different.
-    private func applyCorrectionFromImageAnchor(imageName: String, transform liveTransform: simd_float4x4) {
+    /// Registers an image marker for the current zone: links its name in the
+    /// manifest and stores its authored pose in the graph. Identical work for the
+    /// manual and auto-record paths. Returns the stored record.
+    @discardableResult
+    private func recordImageAnchor(imageName: String, transform: simd_float4x4, zone: Zone) -> ImageAnchorRecord {
+        // Link image name to zone in manifest
+        zoneManifest.addImageName(imageName, toZone: zone.id)
+        saveManifest()
+        currentZone = zoneManifest.zone(byID: zone.id)
+
+        // Record the image anchor's world pose in the graph for accuracy correction.
+        // MUST be stored in the canonical authored coordinate frame! If a drift
+        // correction is already active, the raw live transform is offset.
+        let authoredTransform = session.inverseTransform(transform)
+        let record = ImageAnchorRecord(imageName: imageName, transform: authoredTransform)
+        graph.addImageAnchorRecord(record)
+        saveGraph()
+        return record
+    }
+
+    private func applyCorrectionFromImageAnchor(imageName: String, transform: simd_float4x4) {
+        guard session.isReady else { return }
+
         guard let newCorrection = session.blendedCorrection(
             records: { [graph] name in graph.imageAnchorRecord(named: name) }
         ) else { return }
 
         let previous = session.correctionTransform
-        guard session.correctionDeltaIsSignificant(newCorrection, vs: previous) else { return }
+        
+        let isFirstCorrection = session.skipWorldMap && !session.hasCorrectionApplied
+        
+        guard session.correctionDeltaIsSignificant(newCorrection, vs: previous) || isFirstCorrection else { return }
 
         session.correctionTransform = newCorrection
+        session.updateWaypointRootCorrection(newCorrection)
+        pathRenderer.updateCorrection(newCorrection)
 
-        // Re-render markers (they bake the offset at placement time) and edges.
-        session.removeAllMarkers()
-        for wp in graph.waypoints {
-            session.placeWaypointMarker(for: wp)
+        if isFirstCorrection {
+            restoreMarkers()
         }
-        pathRenderer.renderEdges(graph: graph, correctionTransform: session.correctionTransform)
 
         let pPrev = SIMD3<Float>(previous.columns.3.x, previous.columns.3.y, previous.columns.3.z)
         let pNew = SIMD3<Float>(newCorrection.columns.3.x, newCorrection.columns.3.y, newCorrection.columns.3.z)
@@ -635,6 +793,42 @@ class AdminARManager: NSObject {
         }
     }
 
+    // MARK: - Auto-Save
+
+    /// Saves the world map automatically when quality first reaches "Mapped",
+    /// throttled so repeated `.mapped` transitions don't thrash the disk. No-op
+    /// when auto-save is off, no zone is active, or quality isn't good enough.
+    private func autoSaveWorldMapIfNeeded() {
+        guard autoSaveEnabled, currentZone != nil, session.canSaveWorldMap else { return }
+
+        let now = CACurrentMediaTime()
+        guard now - lastAutoSaveTime >= autoSaveMinInterval else { return }
+        lastAutoSaveTime = now
+
+        session.saveWorldMap { [weak self] success in
+            guard let self, success else { return }
+            self.saveGraph()
+            let zoneName = self.currentZone?.name ?? "default"
+            self.session.status = "Auto-saved world map for \(zoneName)"
+        }
+    }
+
+    /// Flushes graph + manifest (and the world map when quality allows) as the app
+    /// leaves the foreground, so an interrupted session isn't lost. Bypasses the
+    /// throttle since this is a one-shot lifecycle event.
+    func saveOnBackground() {
+        guard currentZone != nil else { return }
+        saveGraph()
+        saveManifest()
+        if autoSaveEnabled, session.canSaveWorldMap {
+            lastAutoSaveTime = CACurrentMediaTime()
+            session.saveWorldMap { [weak self] success in
+                guard let self, success else { return }
+                self.saveGraph()
+            }
+        }
+    }
+
     // MARK: - Tour Path
 
     var tourStopCount: Int {
@@ -695,7 +889,7 @@ class AdminARManager: NSObject {
             }
         }
 
-        pathRenderer.renderPath(positions: allPositions, correctionTransform: session.correctionTransform)
+        pathRenderer.renderPath(positions: allPositions)
 
         if unreachableSegments > 0 {
             session.status = "Tour preview: \(unreachableSegments) unreachable segment(s)"
@@ -746,6 +940,82 @@ class AdminARManager: NSObject {
     func exportWorldMapFile() -> URL? {
         let url = session.worldMapURL
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    // MARK: - Import
+
+    /// Imports a zone bundle (a directory containing `manifest.json` + per-zone subdirectories
+    /// with `graph.json` and `map.worldmap`), replacing all existing zone data.
+    ///
+    /// After import, the admin can switch to any imported zone and resume mapping:
+    /// - **worldMap zones**: `switchZone` loads the imported `map.worldmap` → ARKit
+    ///   relocalizes into the original coordinate frame → waypoints appear correctly.
+    /// - **imageAnchorOnly zones**: `switchZone` skips the world map and waits for a
+    ///   marker scan → `relocalizeFromImageAnchor` applies a yaw-only correction from
+    ///   the stored `ImageAnchorRecord` → waypoints appear correctly.
+    ///
+    /// - Parameter sourceURL: A security-scoped URL pointing to the zone bundle directory
+    ///   (e.g. from `.fileImporter` or AirDrop).
+    func importZoneBundle(from sourceURL: URL) {
+        let accessing = sourceURL.startAccessingSecurityScopedResource()
+
+        let zonesDir = session.zonesDir
+        let fm = FileManager.default
+
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
+            do {
+                // 1. Copy to a temp directory (sourceURL may be read-only / sandboxed)
+                let tempDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.copyItem(at: sourceURL, to: tempDir)
+
+                // 2. Validate manifest
+                let manifestURL = tempDir.appendingPathComponent("manifest.json")
+                guard let data = try? Data(contentsOf: manifestURL),
+                      let newManifest = ZoneManifest.from(jsonData: data) else {
+                    try? fm.removeItem(at: tempDir)
+                    throw NSError(
+                        domain: "CampusAdmin", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Invalid or missing manifest.json in the bundle."]
+                    )
+                }
+
+                // 3. Atomically replace the existing zones directory
+                if fm.fileExists(atPath: zonesDir.path) {
+                    _ = try fm.replaceItemAt(zonesDir, withItemAt: tempDir,
+                                             backupItemName: nil,
+                                             options: .usingNewMetadataOnly)
+                } else {
+                    try fm.moveItem(at: tempDir, to: zonesDir)
+                }
+
+                // 4. Update state on the main actor
+                await MainActor.run {
+                    guard let self else { return }
+
+                    // Clear current scene
+                    self.cancelEdgeSelection()
+                    self.pathRenderer.clearAll()
+                    self.session.removeAllMarkers()
+
+                    // Reset zone state
+                    self.currentZone = nil
+                    self.session.activeZoneID = nil
+                    self.graph = CampusGraph()
+
+                    // Load the imported manifest
+                    self.zoneManifest = newManifest
+
+                    let zoneCount = newManifest.zones.count
+                    self.session.status = "Imported \(zoneCount) zone\(zoneCount == 1 ? "" : "s") — select a zone to resume mapping"
+                }
+            } catch {
+                await MainActor.run {
+                    self?.session.status = "Import failed: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     // MARK: - Clear

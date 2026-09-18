@@ -114,6 +114,12 @@ class ARSessionManager: NSObject {
 
     var activeZoneID: UUID?
 
+    /// When true, `runSession` ignores any saved world map and starts a fresh AR
+    /// frame — localization is then bootstrapped from the first detected image
+    /// marker (image-anchor-only zones). Set by the AR manager from the zone's
+    /// `localizationMode` before calling `runSession`.
+    @ObservationIgnored var skipWorldMap = false
+
     // MARK: - Accuracy Correction
 
     /// Rigid transform that maps an authored-frame position to the live AR-frame
@@ -151,7 +157,29 @@ class ARSessionManager: NSObject {
         return SIMD3<Float>(v.x, v.y, v.z)
     }
 
+    /// Inverse mapping for a full transform matrix. Converts a live AR-frame
+    /// pose back into the authored coordinate system.
+    func inverseTransform(_ matrix: simd_float4x4) -> simd_float4x4 {
+        return correctionTransform.inverse * matrix
+    }
+
     // MARK: - Correction Blending
+
+    /// Which part of a single anchor's rotation to trust when correcting. A wall
+    /// marker's pitch/roll is scan-angle noise that would tip the whole map
+    /// off-vertical; `.yawOnly` keeps only heading-about-gravity (correct outdoors
+    /// in image-anchor-only mode). `.full` is the original 3-DoF behaviour;
+    /// `.translationOnly` strips all rotation.
+    enum RotationCorrectionMode { case full, yawOnly, translationOnly }
+    static let rotationCorrectionMode: RotationCorrectionMode = .yawOnly
+
+    /// Swing-twist decomposition: the component of `q` that rotates about
+    /// world-up (Y). Discards pitch/roll, keeping only heading.
+    static func yawTwist(_ q: simd_quatf) -> simd_quatf {
+        let twist = simd_quatf(ix: 0, iy: q.imag.y, iz: 0, r: q.real)
+        let len = simd_length(twist.vector)
+        return len > 1e-6 ? twist.normalized : simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+    }
 
     /// SE(3) correction candidate from a single anchor: the rigid transform that
     /// takes the authored anchor pose onto the live anchor pose, applied around
@@ -170,7 +198,18 @@ class ARSessionManager: NSObject {
     ) -> simd_float4x4 {
         let qLive = simd_quaternion(live)
         let qAuthored = hasAuthoredRotation ? simd_quaternion(authored) : qLive
-        let deltaR = qLive * qAuthored.inverse
+        let deltaRFull = qLive * qAuthored.inverse
+        let deltaR: simd_quatf
+        switch Self.rotationCorrectionMode {
+        case .full:            deltaR = deltaRFull
+        case .yawOnly:
+            // Difference the per-pose yaws, NOT yawTwist of the product. When the
+            // authored and live scans are tilted differently, swing-twist of the
+            // product couples the two tilts and leaks a few degrees into the
+            // heading; extracting each pose's yaw about gravity first is robust.
+            deltaR = Self.yawTwist(qLive) * Self.yawTwist(qAuthored).inverse
+        case .translationOnly: deltaR = simd_quatf(angle: 0, axis: SIMD3<Float>(0, 1, 0))
+        }
         let pAuthored = SIMD3<Float>(authored.columns.3.x, authored.columns.3.y, authored.columns.3.z)
         let pLive = SIMD3<Float>(live.columns.3.x, live.columns.3.y, live.columns.3.z)
         let rotated = deltaR.act(pAuthored)
@@ -260,6 +299,9 @@ class ARSessionManager: NSObject {
     @ObservationIgnored var onRelocalized: (() -> Void)?
     @ObservationIgnored var onPlaneDetected: (() -> Void)?
     @ObservationIgnored var onImageAnchorDetected: ((String, simd_float4x4) -> Void)?
+    /// Fired (deferred to the next run loop) the first time mapping quality
+    /// reaches `.mapped` after being lower. Used by CampusAdmin for auto-save.
+    @ObservationIgnored var onMappedReached: (() -> Void)?
 
     // MARK: - ARView
 
@@ -334,6 +376,32 @@ class ARSessionManager: NSObject {
     }
 
     // MARK: - Setup
+    
+    private static let preferredVideoFormat: ARConfiguration.VideoFormat? = {
+        let formats = ARWorldTrackingConfiguration.supportedVideoFormats
+        let candidates = formats.filter { $0.imageResolution.width >= 1280 && $0.imageResolution.width < 1920 }
+        let pool = candidates.isEmpty ? formats : candidates
+        return pool.min { lhs, rhs in
+            if lhs.framesPerSecond != rhs.framesPerSecond {
+                return lhs.framesPerSecond < rhs.framesPerSecond
+            }
+            return lhs.imageResolution.width < rhs.imageResolution.width
+        }
+    }()
+    
+    func disablePlaneDetectionIfNeeded() {
+        guard let config = arView.session.configuration as? ARWorldTrackingConfiguration,
+              !config.planeDetection.isEmpty else { return }
+        config.planeDetection = []
+        arView.session.run(config)
+    }
+
+    func reduceImageTrackingIfNeeded() {
+        guard let config = arView.session.configuration as? ARWorldTrackingConfiguration,
+              config.maximumNumberOfTrackedImages > 1 else { return }
+        config.maximumNumberOfTrackedImages = 1
+        arView.session.run(config)
+    }
 
     func setup() {
         guard !hasStarted else { return }
@@ -342,6 +410,16 @@ class ARSessionManager: NSObject {
         WaypointMarkerComponent.registerComponent()
         PathSegmentTag.registerComponent()
         EdgeLineTag.registerComponent()
+
+        arView.renderOptions.formUnion([
+            .disableMotionBlur,
+            .disableDepthOfField,
+            .disableCameraGrain,
+            .disableHDR,
+            .disableGroundingShadows,
+            .disableFaceOcclusions,
+            .disablePersonOcclusion
+        ])
 
         isSetupComplete = true
 
@@ -375,6 +453,7 @@ class ARSessionManager: NSObject {
         status = "Initializing..."
 
         let url = worldMapURL
+        let skipWorldMap = self.skipWorldMap
 
         Task.detached(priority: .userInitiated) { [weak self] in
             // Loading ARReferenceImages is a synchronous and heavy read
@@ -382,8 +461,10 @@ class ARSessionManager: NSObject {
                 inGroupNamed: "ARReferenceImages", bundle: nil
             )
 
-            // Attempt to load saved world map for relocalization synchronously on background thread
-            let worldMap = (try? Data(contentsOf: url)).flatMap {
+            // Attempt to load saved world map for relocalization synchronously on
+            // background thread — unless this is an image-anchor-only zone, which
+            // ignores the map and bootstraps from the first detected marker.
+            let worldMap: ARWorldMap? = skipWorldMap ? nil : (try? Data(contentsOf: url)).flatMap {
                 try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: $0)
             }
 
@@ -392,7 +473,12 @@ class ARSessionManager: NSObject {
 
                 let config = ARWorldTrackingConfiguration()
                 config.planeDetection = [.horizontal]
-                config.environmentTexturing = .automatic
+                config.environmentTexturing = .none
+                config.isLightEstimationEnabled = false
+                if let lowerResFormat = Self.preferredVideoFormat {
+                    config.videoFormat = lowerResFormat
+                }
+                config.maximumNumberOfTrackedImages = 3
 
                 if let refImages = refImages {
                     config.detectionImages = refImages
@@ -402,14 +488,39 @@ class ARSessionManager: NSObject {
                     config.initialWorldMap = worldMap
                     self.isRelocalizing = true
                     self.status = "Relocalizing — move around the mapped area..."
+                } else if skipWorldMap {
+                    self.status = "Point your camera at a campus marker to begin"
                 } else {
                     self.status = "Scanning — point at the floor..."
                 }
 
+                self.arView.session.delegateQueue = .main
                 self.arView.session.delegate = self
                 self.arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
             }
         }
+    }
+
+    func tearDown() {
+        guard isSetupComplete else { return }
+
+        arView.session.pause()
+        arView.session.delegate = nil
+
+        let allAnchors = Array(arView.scene.anchors)
+        for anchor in allAnchors {
+            arView.scene.removeAnchor(anchor)
+        }
+
+        isRelocalizing = false
+        isReady = false
+        stableFrameCount = 0
+        imageAnchorsDetected = 0
+        correctionTransform = matrix_identity_float4x4
+        recentImageAnchors = [:]
+        hasStarted = false
+        isSetupComplete = false
+        status = "Session ended"
     }
 
     // MARK: - World Map Save / Load
@@ -476,9 +587,32 @@ class ARSessionManager: NSObject {
 
     // MARK: - Marker Rendering
 
+    /// Returns the shared "WaypointRoot" anchor, creating it if needed.
+    ///
+    /// Looked up by name from the scene (rather than cached in a property) so a
+    /// session restart — which removes all scene anchors — can't leave us holding
+    /// a dangling root that markers get parented to off-screen. On creation the
+    /// root is seeded with the current `correctionTransform` so the very first
+    /// marker is already drift-corrected.
+    func getOrCreateWaypointRoot() -> AnchorEntity {
+        if let existing = arView.scene.anchors.first(where: { $0.name == "WaypointRoot" }) as? AnchorEntity {
+            return existing
+        }
+        let root = AnchorEntity(world: .zero)
+        root.name = "WaypointRoot"
+        root.transform.matrix = correctionTransform
+        arView.scene.addAnchor(root)
+        return root
+    }
+
     func placeWaypointMarker(for waypoint: Waypoint) {
-        let position = transform(waypoint.simdPosition)
-        let anchor = AnchorEntity(world: position)
+        // A plain Entity (NOT an AnchorEntity) so its world transform composes
+        // with the WaypointRoot's correction transform. A nested AnchorEntity
+        // would be independently world-anchored by RealityKit and ignore the
+        // root's correction — rendering the marker offset from where it was
+        // placed once a drift correction is active.
+        let container = Entity()
+        container.position = waypoint.simdPosition
 
         let color: UIColor = switch waypoint.type {
         case .location: .systemBlue
@@ -501,7 +635,7 @@ class ARSessionManager: NSObject {
             waypointType: waypoint.type
         ))
 
-        anchor.addChild(sphere)
+        container.addChild(sphere)
 
         // Billboard label for location and gateway waypoints
         if waypoint.isLocation || waypoint.isGateway {
@@ -520,19 +654,20 @@ class ARSessionManager: NSObject {
             let textBounds = textMesh.bounds
             textEntity.position = SIMD3(-textBounds.center.x, 0.08, 0)
             textEntity.components.set(BillboardComponent())
-            anchor.addChild(textEntity)
+            container.addChild(textEntity)
         }
 
-        arView.scene.addAnchor(anchor)
+        getOrCreateWaypointRoot().addChild(container)
+    }
+
+    func updateWaypointRootCorrection(_ correction: simd_float4x4) {
+        guard let root = arView.scene.anchors.first(where: { $0.name == "WaypointRoot" }) as? AnchorEntity else { return }
+        root.transform.matrix = correction
     }
 
     func removeAllMarkers() {
-        let anchorsToRemove = arView.scene.anchors.filter { anchor in
-            anchor.children.contains { $0.components.has(WaypointMarkerComponent.self) }
-        }
-        for anchor in anchorsToRemove {
-            arView.scene.removeAnchor(anchor)
-        }
+        guard let root = arView.scene.anchors.first(where: { $0.name == "WaypointRoot" }) as? AnchorEntity else { return }
+        root.children.removeAll()
     }
 
     // MARK: - Raycast
@@ -548,6 +683,29 @@ class ARSessionManager: NSObject {
         let results = arView.session.raycast(query)
         guard let result = results.first else { return nil }
 
+        return SIMD3<Float>(
+            result.worldTransform.columns.3.x,
+            result.worldTransform.columns.3.y,
+            result.worldTransform.columns.3.z
+        )
+    }
+
+    /// Raycasts straight down from the current camera position to the floor.
+    /// Returns the live-frame floor point directly beneath the device, or nil if
+    /// no horizontal plane is hit. Used by breadcrumb path recording so dropped
+    /// anchors sit on the floor (matching tap-placed waypoints) rather than at
+    /// head height.
+    func floorPointBelowCamera() -> SIMD3<Float>? {
+        guard let frame = arView.session.currentFrame else { return nil }
+        let cam = frame.camera.transform
+        let origin = SIMD3<Float>(cam.columns.3.x, cam.columns.3.y, cam.columns.3.z)
+        let query = ARRaycastQuery(
+            origin: origin,
+            direction: SIMD3<Float>(0, -1, 0),
+            allowing: .existingPlaneGeometry,
+            alignment: .horizontal
+        )
+        guard let result = arView.session.raycast(query).first else { return nil }
         return SIMD3<Float>(
             result.worldTransform.columns.3.x,
             result.worldTransform.columns.3.y,
@@ -667,7 +825,13 @@ extension ARSessionManager: ARSessionDelegate {
             @unknown default: .notAvailable
             }
             if newQuality != mappingQuality {
+                let wasMapped = mappingQuality == .mapped
                 mappingQuality = newQuality
+                // Notify once on the rising edge into `.mapped` so the admin app
+                // can auto-save the world map without the operator tapping Save.
+                if newQuality == .mapped, !wasMapped, let callback = onMappedReached {
+                    DispatchQueue.main.async { callback() }
+                }
             }
 
             if isRelocalizing {

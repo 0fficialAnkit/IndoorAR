@@ -79,6 +79,12 @@ struct UserNavigationView: View {
         .onChange(of: userManager.session.cameraPosition) {
             userManager.updateNearestLocation()
         }
+        .onAppear {
+            userManager.session.setup()
+        }
+        .onDisappear {
+            userManager.session.tearDown()
+        }
     }
 
     // MARK: - Status Bar
@@ -204,9 +210,9 @@ struct UserNavigationView: View {
             VStack(alignment: .leading, spacing: 2) {
                 if userManager.isTouring {
                     Text("Tour: \(userManager.tourName)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("Stop \(userManager.currentTourStopIndex + 1)/\(userManager.tourStops.count): \(destination.label)")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    Text("Stop \(userManager.visitedTourIDs.count + 1)/\(userManager.tourCandidateIDs.count): \(destination.label)")
                         .font(.caption)
                         .bold()
                 } else {

@@ -5,15 +5,82 @@
 
 import Foundation
 
+/// How a zone bootstraps an AR coordinate frame at session start.
+/// Mirrors GlimpseGU's `LocalizationMode` exactly — the on-disk key
+/// (`localizationMode`) and raw values (`worldMap`/`imageAnchorOnly`) are part of
+/// the shared data contract and must match so GlimpseGU reads authored zones.
+enum LocalizationMode: String, Codable, Hashable {
+    /// Default. The saved world map is loaded and ARKit relocalizes against it;
+    /// image anchors then provide drift correction.
+    case worldMap
+    /// Skip the world map entirely. Localization is bootstrapped purely by the
+    /// first detected image anchor. Intended for outdoor zones where the saved
+    /// world map is unreliable (variable lighting, foliage, transient features).
+    case imageAnchorOnly
+}
+
 struct Zone: Identifiable, Codable, Hashable {
     let id: UUID
     var name: String
     var referenceImageNames: [String]
+    var localizationMode: LocalizationMode
+    /// Optional WGS84 geofence centroid + radius (metres), used by the consumer app
+    /// (GlimpseGU) only to *pre-select* this zone from a coarse GPS fix before any
+    /// marker is seen (Role 1). Authored here in CampusAdmin. All three nil ⇒ the zone
+    /// opts out of GPS pre-selection and behaves as before. GPS never moves the scene.
+    /// Keys must stay byte-identical to GlimpseGU's Zone.
+    var latitude: Double?
+    var longitude: Double?
+    var geofenceRadius: Double?
 
-    init(id: UUID = UUID(), name: String, referenceImageNames: [String] = []) {
+    /// True when this zone carries enough geo data to be GPS-preselected.
+    var hasGeofence: Bool { latitude != nil && longitude != nil && geofenceRadius != nil }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        referenceImageNames: [String] = [],
+        localizationMode: LocalizationMode = .worldMap,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        geofenceRadius: Double? = nil
+    ) {
         self.id = id
         self.name = name
         self.referenceImageNames = referenceImageNames
+        self.localizationMode = localizationMode
+        self.latitude = latitude
+        self.longitude = longitude
+        self.geofenceRadius = geofenceRadius
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, referenceImageNames, localizationMode
+        case latitude, longitude, geofenceRadius
+    }
+
+    // Decodes a Zone, defaulting `localizationMode` to `.worldMap` and leaving the
+    // geofence nil when those keys are absent so older manifests keep working.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.referenceImageNames = try c.decodeIfPresent([String].self, forKey: .referenceImageNames) ?? []
+        self.localizationMode = try c.decodeIfPresent(LocalizationMode.self, forKey: .localizationMode) ?? .worldMap
+        self.latitude = try c.decodeIfPresent(Double.self, forKey: .latitude)
+        self.longitude = try c.decodeIfPresent(Double.self, forKey: .longitude)
+        self.geofenceRadius = try c.decodeIfPresent(Double.self, forKey: .geofenceRadius)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(referenceImageNames, forKey: .referenceImageNames)
+        try c.encode(localizationMode, forKey: .localizationMode)
+        try c.encodeIfPresent(latitude, forKey: .latitude)
+        try c.encodeIfPresent(longitude, forKey: .longitude)
+        try c.encodeIfPresent(geofenceRadius, forKey: .geofenceRadius)
     }
 }
 
@@ -105,6 +172,16 @@ struct ZoneManifest: Codable {
         crossZoneEdges.filter { $0.fromZoneID == zoneID || $0.toZoneID == zoneID }
     }
 
+    /// Equirectangular (tangent-plane) distance in metres — accurate to well under a
+    /// metre at campus scale (matches GlimpseGU's `ZoneManifest.geoDistanceMeters`).
+    static func geoDistanceMeters(_ lat1: Double, _ lon1: Double, _ lat2: Double, _ lon2: Double) -> Double {
+        let metresPerDegLat = 111_320.0
+        let midLatRad = ((lat1 + lat2) / 2) * .pi / 180
+        let dx = (lon2 - lon1) * metresPerDegLat * cos(midLatRad)
+        let dy = (lat2 - lat1) * metresPerDegLat
+        return (dx * dx + dy * dy).squareRoot()
+    }
+
     // MARK: - Serialization
 
     static let jsonEncoder: JSONEncoder = {
@@ -113,13 +190,12 @@ struct ZoneManifest: Codable {
         return encoder
     }()
 
-    static let jsonDecoder = JSONDecoder()
-
     var jsonData: Data? {
         try? Self.jsonEncoder.encode(self)
     }
 
     static func from(jsonData: Data) -> ZoneManifest? {
-        try? jsonDecoder.decode(ZoneManifest.self, from: jsonData)
+        let decoder = JSONDecoder()
+        return try? decoder.decode(ZoneManifest.self, from: jsonData)
     }
 }

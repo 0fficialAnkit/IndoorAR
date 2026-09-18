@@ -10,11 +10,31 @@ import UIKit
 class PathRenderer {
 
     private weak var arView: ARView?
-    private var pathAnchors: [AnchorEntity] = []
-    private var edgeAnchors: [AnchorEntity] = []
-
+    private var pathAnchors: [Entity] = []
+    private var edgeAnchors: [Entity] = []
+    
     init(arView: ARView) {
         self.arView = arView
+    }
+
+    private func getOrCreatePathRoot() -> AnchorEntity {
+        if let existing = arView?.scene.anchors.first(where: { $0.name == "PathRoot" }) as? AnchorEntity {
+            return existing
+        }
+        let root = AnchorEntity(world: .zero)
+        root.name = "PathRoot"
+        arView?.scene.addAnchor(root)
+        return root
+    }
+
+    private func getOrCreateEdgeRoot() -> AnchorEntity {
+        if let existing = arView?.scene.anchors.first(where: { $0.name == "EdgeRoot" }) as? AnchorEntity {
+            return existing
+        }
+        let root = AnchorEntity(world: .zero)
+        root.name = "EdgeRoot"
+        arView?.scene.addAnchor(root)
+        return root
     }
 
     // MARK: - Navigation Path (yellow)
@@ -23,28 +43,24 @@ class PathRenderer {
     /// optionally remapped into the live AR-frame via `correctionTransform`.
     func renderPath(
         positions: [SIMD3<Float>],
-        color: UIColor = .systemYellow,
-        correctionTransform: simd_float4x4 = matrix_identity_float4x4
+        color: UIColor = .systemYellow
     ) {
         clearPath()
-        guard positions.count >= 2, let arView else { return }
+        guard positions.count >= 2, arView != nil else { return }
 
-        let corrected = positions.map { p -> SIMD3<Float> in
-            let v = correctionTransform * SIMD4<Float>(p.x, p.y, p.z, 1)
-            return SIMD3<Float>(v.x, v.y, v.z)
-        }
-        for i in 0..<(corrected.count - 1) {
-            let anchor = createSegment(from: corrected[i], to: corrected[i + 1], color: color)
+        let root = getOrCreatePathRoot()
+
+        for i in 0..<(positions.count - 1) {
+            let anchor = createSegment(from: positions[i], to: positions[i + 1], color: color)
             anchor.children.first?.components.set(PathSegmentTag())
+            root.addChild(anchor)
             pathAnchors.append(anchor)
-            arView.scene.addAnchor(anchor)
         }
     }
 
     func clearPath() {
-        guard let arView else { return }
-        for anchor in pathAnchors {
-            arView.scene.removeAnchor(anchor)
+        if let root = arView?.scene.anchors.first(where: { $0.name == "PathRoot" }) as? AnchorEntity {
+            root.children.removeAll()
         }
         pathAnchors.removeAll()
     }
@@ -55,38 +71,42 @@ class PathRenderer {
     /// remapped through `correctionTransform`.
     func renderEdges(
         graph: CampusGraph,
-        color: UIColor = .systemGreen,
-        correctionTransform: simd_float4x4 = matrix_identity_float4x4
+        color: UIColor = .systemGreen
     ) {
         clearEdges()
-        guard let arView else { return }
+        guard arView != nil else { return }
 
-        func apply(_ p: SIMD3<Float>) -> SIMD3<Float> {
-            let v = correctionTransform * SIMD4<Float>(p.x, p.y, p.z, 1)
-            return SIMD3<Float>(v.x, v.y, v.z)
-        }
+        let root = getOrCreateEdgeRoot()
 
         for edge in graph.edges {
             guard let from = graph.getWaypoint(byID: edge.fromID),
                   let to = graph.getWaypoint(byID: edge.toID) else { continue }
 
             let anchor = createSegment(
-                from: apply(from.simdPosition),
-                to: apply(to.simdPosition),
+                from: from.simdPosition,
+                to: to.simdPosition,
                 color: color
             )
             anchor.children.first?.components.set(EdgeLineTag())
+            root.addChild(anchor)
             edgeAnchors.append(anchor)
-            arView.scene.addAnchor(anchor)
         }
     }
 
     func clearEdges() {
-        guard let arView else { return }
-        for anchor in edgeAnchors {
-            arView.scene.removeAnchor(anchor)
+        if let root = arView?.scene.anchors.first(where: { $0.name == "EdgeRoot" }) as? AnchorEntity {
+            root.children.removeAll()
         }
         edgeAnchors.removeAll()
+    }
+    
+    func updateCorrection(_ correction: simd_float4x4) {
+        if let pathRoot = arView?.scene.anchors.first(where: { $0.name == "PathRoot" }) as? AnchorEntity {
+            pathRoot.transform.matrix = correction
+        }
+        if let edgeRoot = arView?.scene.anchors.first(where: { $0.name == "EdgeRoot" }) as? AnchorEntity {
+            edgeRoot.transform.matrix = correction
+        }
     }
 
     // MARK: - Clear All
@@ -102,12 +122,17 @@ class PathRenderer {
         from start: SIMD3<Float>,
         to end: SIMD3<Float>,
         color: UIColor
-    ) -> AnchorEntity {
+    ) -> Entity {
         let midpoint = (start + end) / 2
         let direction = end - start
         let length = simd_length(direction)
 
-        let anchor = AnchorEntity(world: midpoint)
+        // A plain Entity (NOT an AnchorEntity) so its transform composes with the
+        // path/edge root's correction transform. A nested AnchorEntity would be
+        // independently world-anchored by RealityKit and ignore the root's
+        // correction, drawing the segment offset from its waypoints.
+        let segment = Entity()
+        segment.position = midpoint
 
         let box = ModelEntity(
             mesh: .generateBox(width: 0.015, height: 0.005, depth: length),
@@ -124,7 +149,7 @@ class PathRenderer {
             box.orientation = simd_quatf(rotationMatrix)
         }
 
-        anchor.addChild(box)
-        return anchor
+        segment.addChild(box)
+        return segment
     }
 }

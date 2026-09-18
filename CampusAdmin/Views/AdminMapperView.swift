@@ -4,8 +4,10 @@
 //
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AdminMapperView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var adminManager = AdminARManager()
     @State private var showGraphSheet = false
     @State private var showJSONSheet = false
@@ -16,6 +18,9 @@ struct AdminMapperView: View {
     @State private var showNewZoneAlert = false
     @State private var newZoneName = ""
     @State private var showLinkZonesSheet = false
+    @State private var showImportConfirm = false
+    @State private var showFileImporter = false
+    @State private var pendingImportURL: URL?
 
     var body: some View {
         ZStack {
@@ -63,6 +68,41 @@ struct AdminMapperView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This will delete all zones, waypoints, edges, and saved world maps.")
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.folder],
+            onCompletion: { result in
+                if case .success(let url) = result {
+                    pendingImportURL = url
+                    showImportConfirm = true
+                }
+            }
+        )
+        .alert("Import Zone Bundle?", isPresented: $showImportConfirm) {
+            Button("Import", role: .destructive) {
+                if let url = pendingImportURL {
+                    adminManager.importZoneBundle(from: url)
+                    pendingImportURL = nil
+                    // Open zone sheet after a short delay so the admin can pick a zone
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        showZoneSheet = true
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingImportURL = nil }
+        } message: {
+            Text("This will replace all existing zones, waypoints, edges, and world maps with the imported data.")
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background || phase == .inactive {
+                adminManager.saveOnBackground()
+            }
+        }
+        .onChange(of: adminManager.session.cameraPosition) {
+            if adminManager.isRecordingPath {
+                adminManager.recordBreadcrumbTick()
+            }
         }
     }
 
@@ -153,13 +193,19 @@ struct AdminMapperView: View {
                 if adminManager.edgeStartID != nil {
                     adminManager.cancelEdgeSelection()
                 }
+                if adminManager.mode != .recordPath && adminManager.isRecordingPath {
+                    adminManager.stopPathRecording()
+                }
             }
 
             // Mode-specific controls
-            if adminManager.mode == .place {
+            switch adminManager.mode {
+            case .place:
                 placeModeControls
-            } else {
+            case .connect:
                 connectModeControls
+            case .recordPath:
+                recordPathControls
             }
 
             // Action buttons — row 1
@@ -195,6 +241,26 @@ struct AdminMapperView: View {
             .buttonStyle(.bordered)
             .font(.caption)
 
+            // Automation toggles
+            HStack(spacing: 12) {
+                Button {
+                    adminManager.autoRecordMarkers.toggle()
+                } label: {
+                    Label("Auto-Rec", systemImage: adminManager.autoRecordMarkers ? "checkmark.circle.fill" : "circle")
+                }
+                .tint(adminManager.autoRecordMarkers ? .green : .secondary)
+
+                Button {
+                    adminManager.autoSaveEnabled.toggle()
+                } label: {
+                    Label("Auto-Save", systemImage: adminManager.autoSaveEnabled ? "checkmark.circle.fill" : "circle")
+                }
+                .tint(adminManager.autoSaveEnabled ? .green : .secondary)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(.caption2)
+
             // Action buttons — row 2
             HStack(spacing: 12) {
 //                Button {
@@ -213,6 +279,12 @@ struct AdminMapperView: View {
                     showExportSheet = true
                 } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
+                }
+
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("Import", systemImage: "square.and.arrow.down")
                 }
 
                 Button {
@@ -261,6 +333,40 @@ struct AdminMapperView: View {
             }
             .disabled(adminManager.graph.waypoints.isEmpty)
             .buttonStyle(.bordered)
+        }
+    }
+
+    // MARK: - Record Path Mode Controls
+
+    private var recordPathControls: some View {
+        HStack {
+            if adminManager.isRecordingPath {
+                Button(role: .destructive) {
+                    adminManager.stopPathRecording()
+                } label: {
+                    Label("Stop (\(adminManager.breadcrumbCount))", systemImage: "stop.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+
+                Text("Walk the route — anchors drop automatically")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    adminManager.startPathRecording()
+                } label: {
+                    Label("Start Walking", systemImage: "figure.walk.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(adminManager.currentZone == nil)
+
+                Text("Auto-drops connected anchors as you walk")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
         }
     }
 

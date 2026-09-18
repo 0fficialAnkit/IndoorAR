@@ -20,6 +20,12 @@ struct ImageAnchorRecord: Codable, Hashable {
     let ry: Double?
     let rz: Double?
     let rw: Double?
+    /// Optional GPS geo-tag captured at authoring (Phase 2 of the GPS/AR fusion plan).
+    /// One geo-tagged marker pins a zone's local↔ENU frame; consumed by GlimpseGU.
+    /// All nil ⇒ no geo-tag; marker still works as before. Keys byte-identical to GlimpseGU.
+    let latitude: Double?
+    let longitude: Double?
+    let trueHeadingDeg: Double?
 
     init(imageName: String, x: Double, y: Double, z: Double) {
         self.imageName = imageName
@@ -27,6 +33,7 @@ struct ImageAnchorRecord: Codable, Hashable {
         self.y = y
         self.z = z
         self.rx = nil; self.ry = nil; self.rz = nil; self.rw = nil
+        self.latitude = nil; self.longitude = nil; self.trueHeadingDeg = nil
     }
 
     init(imageName: String, position: SIMD3<Float>) {
@@ -35,9 +42,11 @@ struct ImageAnchorRecord: Codable, Hashable {
         self.y = Double(position.y)
         self.z = Double(position.z)
         self.rx = nil; self.ry = nil; self.rz = nil; self.rw = nil
+        self.latitude = nil; self.longitude = nil; self.trueHeadingDeg = nil
     }
 
-    init(imageName: String, transform: simd_float4x4) {
+    init(imageName: String, transform: simd_float4x4,
+         latitude: Double? = nil, longitude: Double? = nil, trueHeadingDeg: Double? = nil) {
         self.imageName = imageName
         self.x = Double(transform.columns.3.x)
         self.y = Double(transform.columns.3.y)
@@ -47,6 +56,9 @@ struct ImageAnchorRecord: Codable, Hashable {
         self.ry = Double(q.vector.y)
         self.rz = Double(q.vector.z)
         self.rw = Double(q.vector.w)
+        self.latitude = latitude
+        self.longitude = longitude
+        self.trueHeadingDeg = trueHeadingDeg
     }
 
     var simdPosition: SIMD3<Float> {
@@ -65,6 +77,9 @@ struct ImageAnchorRecord: Codable, Hashable {
         rx != nil && ry != nil && rz != nil && rw != nil
     }
 
+    /// True when this marker carries a GPS geo-tag (position at least).
+    var hasGeoTag: Bool { latitude != nil && longitude != nil }
+
     /// Authored 4×4 transform. Falls back to identity rotation when not recorded.
     var authoredTransform: simd_float4x4 {
         var t = simd_float4x4(authoredRotation)
@@ -81,6 +96,16 @@ struct CampusGraph: Codable {
     var tourPath: TourPath?
     var imageAnchorRecords: [ImageAnchorRecord]
 
+    enum CodingKeys: String, CodingKey {
+        case waypoints
+        case edges
+        case tourPath
+        case imageAnchorRecords
+    }
+
+    private(set) var waypointIndex: [UUID: Waypoint] = [:]
+    private(set) var adjacencyList: [UUID: [(waypoint: Waypoint, edge: Edge)]] = [:]
+
     init(
         waypoints: [Waypoint] = [],
         edges: [Edge] = [],
@@ -91,12 +116,29 @@ struct CampusGraph: Codable {
         self.edges = edges
         self.tourPath = tourPath
         self.imageAnchorRecords = imageAnchorRecords
+        buildIndices()
+    }
+
+    mutating func buildIndices() {
+        waypointIndex = Dictionary(uniqueKeysWithValues: waypoints.map { ($0.id, $0) })
+        adjacencyList.removeAll(keepingCapacity: true)
+        
+        for wp in waypoints {
+            adjacencyList[wp.id] = []
+        }
+        
+        for edge in edges {
+            guard let fromWP = waypointIndex[edge.fromID],
+                  let toWP = waypointIndex[edge.toID] else { continue }
+            adjacencyList[edge.fromID]?.append((toWP, edge))
+            adjacencyList[edge.toID]?.append((fromWP, edge))
+        }
     }
 
     // MARK: - Waypoint Lookups
 
     func getWaypoint(byID id: UUID) -> Waypoint? {
-        waypoints.first { $0.id == id }
+        waypointIndex[id]
     }
 
     var locationWaypoints: [Waypoint] {
@@ -119,15 +161,11 @@ struct CampusGraph: Codable {
     // MARK: - Edge Lookups
 
     func edges(for waypointID: UUID) -> [Edge] {
-        edges.filter { $0.connects(waypointID) }
+        adjacencyList[waypointID]?.map { $0.edge } ?? []
     }
 
     func neighbors(of waypointID: UUID) -> [(waypoint: Waypoint, edge: Edge)] {
-        edges(for: waypointID).compactMap { edge in
-            guard let otherID = edge.otherEnd(from: waypointID),
-                  let other = getWaypoint(byID: otherID) else { return nil }
-            return (other, edge)
-        }
+        adjacencyList[waypointID] ?? []
     }
 
     func hasEdge(between a: UUID, and b: UUID) -> Bool {
@@ -144,6 +182,7 @@ struct CampusGraph: Codable {
 
     mutating func addWaypoint(_ waypoint: Waypoint) {
         waypoints.append(waypoint)
+        buildIndices()
     }
 
     mutating func addEdge(from: UUID, to: UUID) {
@@ -153,16 +192,19 @@ struct CampusGraph: Codable {
               from != to
         else { return }
         edges.append(Edge(from: wp1, to: wp2))
+        buildIndices()
     }
 
     mutating func removeWaypoint(_ id: UUID) {
         waypoints.removeAll { $0.id == id }
         edges.removeAll { $0.connects(id) }
         tourPath?.orderedWaypointIDs.removeAll { $0 == id }
+        buildIndices()
     }
 
     mutating func removeEdge(_ id: UUID) {
         edges.removeAll { $0.id == id }
+        buildIndices()
     }
 
     mutating func addImageAnchorRecord(_ record: ImageAnchorRecord) {
@@ -189,6 +231,7 @@ struct CampusGraph: Codable {
                 edges[i].weight = other.distance(to: updated)
             }
         }
+        buildIndices()
     }
 
     // MARK: - Merged Graph Builder
@@ -201,23 +244,25 @@ struct CampusGraph: Codable {
     ) -> CampusGraph {
         var allWaypoints: [Waypoint] = []
         var allEdges: [Edge] = []
+        var seenWaypoints: Set<UUID> = []
+        var seenEdges: Set<UUID> = []
 
         for (zoneID, graph) in zoneGraphs {
-            // Stamp each waypoint with its owning zone ID.
-            // Waypoints may have nil zoneID if created before the zones feature
-            // or if the admin didn't have a zone selected. This ensures
-            // splitPathByZone can correctly segment cross-zone paths.
             for var wp in graph.waypoints {
+                guard seenWaypoints.insert(wp.id).inserted else { continue }
                 if wp.zoneID == nil {
                     wp.zoneID = zoneID
                 }
                 allWaypoints.append(wp)
             }
-            allEdges.append(contentsOf: graph.edges)
+            for edge in graph.edges {
+                guard seenEdges.insert(edge.id).inserted else { continue }
+                allEdges.append(edge)
+            }
         }
 
-        // Add cross-zone edges as regular edges in the merged graph
         for czEdge in crossZoneEdges {
+            guard seenEdges.insert(czEdge.id).inserted else { continue }
             let edge = Edge(
                 id: czEdge.id,
                 fromID: czEdge.fromWaypointID,
@@ -227,7 +272,9 @@ struct CampusGraph: Codable {
             allEdges.append(edge)
         }
 
-        return CampusGraph(waypoints: allWaypoints, edges: allEdges)
+        var merged = CampusGraph(waypoints: allWaypoints, edges: allEdges)
+        merged.buildIndices()
+        return merged
     }
 
     // MARK: - Serialization
@@ -236,11 +283,6 @@ struct CampusGraph: Codable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
-    }()
-
-    static let jsonDecoder: JSONDecoder = {
-        let decoder = JSONDecoder()
-        return decoder
     }()
 
     var jsonData: Data? {
@@ -254,7 +296,10 @@ struct CampusGraph: Codable {
     }
 
     static func from(jsonData: Data) -> CampusGraph? {
-        try? jsonDecoder.decode(CampusGraph.self, from: jsonData)
+        let decoder = JSONDecoder()
+        var graph = try? decoder.decode(CampusGraph.self, from: jsonData)
+        graph?.buildIndices()
+        return graph
     }
 
     static func from(bundleResource name: String) -> CampusGraph? {

@@ -12,7 +12,7 @@ import RealityKit
 enum NavigationState: Equatable {
     case idle
     case navigating(destinationID: UUID)
-    case touring(stopIndex: Int)
+    case touring(stopID: UUID)
 }
 
 // MARK: - Zone Transition State
@@ -64,7 +64,7 @@ class UserARManager {
     @ObservationIgnored private var lastGatewayTransitionTime: TimeInterval = 0
     private let gatewayCooldown: TimeInterval = 10.0
     /// Distance threshold for gateway proximity detection (meters).
-    private let gatewayProximityThreshold: Float = 2.5
+    private let gatewayProximityThreshold: Float = 0.8
 
     // MARK: - Location State
 
@@ -95,15 +95,19 @@ class UserARManager {
 
     // MARK: - Tour State
 
-    var tourStops: [Waypoint] = []
-    var currentTourStopIndex: Int = 0
+    var tourCandidateIDs: [UUID] = []
+    var visitedTourIDs: Set<UUID> = []
+
+    private var activeTourPath: TourPath? {
+        return graph.tourPath
+    }
 
     var hasTour: Bool {
         (graph.tourPath?.orderedWaypointIDs.count ?? 0) >= 2
     }
 
     var tourName: String {
-        graph.tourPath?.name ?? "Campus Tour"
+        activeTourPath?.name ?? "Campus Tour"
     }
 
     // MARK: - Init
@@ -132,7 +136,12 @@ class UserARManager {
         let manifestURL = session.manifestURL
         Task.detached(priority: .userInitiated) {
             guard let data = try? Data(contentsOf: manifestURL),
-                  let loaded = ZoneManifest.from(jsonData: data) else { return }
+                  let loaded = ZoneManifest.from(jsonData: data) else { 
+                await MainActor.run {
+                    self.session.status = "Import a zone bundle to begin"
+                }
+                return 
+            }
             await MainActor.run {
                 self.zoneManifest = loaded
             }
@@ -190,34 +199,32 @@ class UserARManager {
                 return segment.zoneID == zoneID
             }
         }
-        // If no segments found after active zone, allow the transition
-        // (might be a simple two-zone case or the segments are already pruned)
-        return true
+        return false
     }
 
     // MARK: - Accuracy Correction
 
     private func applyCorrectionFromImageAnchor(imageName: String, transform: simd_float4x4) {
-        guard isRelocalized else { return }
-
-        // Recompute the full SE(3) correction from every anchor seen recently.
-        // The single `imageName` argument is just the trigger — the blender
-        // pulls fresh transforms for all visible anchors out of the session's
-        // recentImageAnchors cache.
         guard let newCorrection = session.blendedCorrection(
             records: { [graph] name in graph.imageAnchorRecord(named: name) }
         ) else { return }
 
         let previous = session.correctionTransform
+        
+        if !isRelocalized {
+            session.correctionTransform = newCorrection
+            session.updateWaypointRootCorrection(newCorrection)
+            pathRenderer.updateCorrection(newCorrection)
+            
+            handleRelocalized()
+            return
+        }
+
         guard session.correctionDeltaIsSignificant(newCorrection, vs: previous) else { return }
 
         session.correctionTransform = newCorrection
-
-        // Re-render everything with the new correction
-        placeLocationMarkers()
-        if isActive {
-            rerenderActivePath()
-        }
+        session.updateWaypointRootCorrection(newCorrection)
+        pathRenderer.updateCorrection(newCorrection)
 
         let pPrev = SIMD3<Float>(previous.columns.3.x, previous.columns.3.y, previous.columns.3.z)
         let pNew = SIMD3<Float>(newCorrection.columns.3.x, newCorrection.columns.3.y, newCorrection.columns.3.z)
@@ -243,10 +250,20 @@ class UserARManager {
         // Switch zone
         activeZone = zone
         session.activeZoneID = zone.id
+        session.skipWorldMap = (zone.localizationMode == .imageAnchorOnly)
         isRelocalized = false
 
-        // Load zone's graph
-        loadGraph()
+        // Load zone's graph synchronously to prevent relocalization race
+        let graphURL = session.graphURL
+        if let data = try? Data(contentsOf: graphURL),
+           let parsed = CampusGraph.from(jsonData: data) {
+            self.graph = parsed
+        } else {
+            self.graph = CampusGraph()
+        }
+        
+        // Asynchronously rebuild the merged cross-zone graph
+        rebuildMergedGraph()
 
         // Restart session (loads zone's world map for relocalization)
         session.runSession()
@@ -279,23 +296,7 @@ class UserARManager {
 
     // MARK: - Graph Loading
 
-    func loadGraph() {
-        let graphURL = session.graphURL
-        Task.detached(priority: .userInitiated) {
-            let loadedGraph: CampusGraph
-            if let data = try? Data(contentsOf: graphURL),
-               let parsed = CampusGraph.from(jsonData: data) {
-                loadedGraph = parsed
-            } else {
-                loadedGraph = CampusGraph()
-            }
-            
-            await MainActor.run {
-                self.graph = loadedGraph
-                self.rebuildMergedGraph()
-            }
-        }
-    }
+
 
     /// Loads all zone graphs and combines them with cross-zone edges for Dijkstra.
     func rebuildMergedGraph() {
@@ -348,28 +349,29 @@ class UserARManager {
         Task.detached(priority: .userInitiated) {
             defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
             do {
-                // Remove existing zones directory
-                if fm.fileExists(atPath: zonesDir.path) {
-                    try fm.removeItem(at: zonesDir)
+                // 1. Create a temporary directory
+                let tempDir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.copyItem(at: sourceURL, to: tempDir)
+
+                // 2. Validate the manifest inside the temporary directory
+                let manifestURL = tempDir.appendingPathComponent("manifest.json")
+                guard let data = try? Data(contentsOf: manifestURL),
+                      let newManifest = ZoneManifest.from(jsonData: data) else {
+                    try? fm.removeItem(at: tempDir)
+                    throw NSError(domain: "CampusUser", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid or missing manifest.json in the bundle."])
                 }
 
-                // Copy imported bundle to Documents/zones/
-                try fm.copyItem(at: sourceURL, to: zonesDir)
-
-                let manifestURL = zonesDir.appendingPathComponent("manifest.json")
-                let newManifest = (try? Data(contentsOf: manifestURL)).flatMap { ZoneManifest.from(jsonData: $0) }
+                // 3. Atomically replace the existing zonesDir
+                if fm.fileExists(atPath: zonesDir.path) {
+                    _ = try fm.replaceItemAt(zonesDir, withItemAt: tempDir, backupItemName: nil, options: .usingNewMetadataOnly)
+                } else {
+                    try fm.moveItem(at: tempDir, to: zonesDir)
+                }
 
                 await MainActor.run {
-                    if let newManifest {
-                        self.zoneManifest = newManifest
-                    }
-
-                    if self.hasZoneData {
-                        self.rebuildMergedGraph()
-                        self.session.status = "Imported \(self.zoneManifest.zones.count) zone(s) — scan a marker to begin"
-                    } else {
-                        self.session.status = "Import failed — no valid zone data found"
-                    }
+                    self.zoneManifest = newManifest
+                    self.rebuildMergedGraph()
+                    self.session.status = "Imported \(self.zoneManifest.zones.count) zone(s) — scan a marker to begin"
                 }
             } catch {
                 await MainActor.run {
@@ -501,7 +503,8 @@ class UserARManager {
         var bestDist: Float = .infinity
 
         for wp in graph.locationWaypoints {
-            let dist = simd_distance(wp.simdPosition, camPos)
+            let correctedPos = session.transform(wp.simdPosition)
+            let dist = simd_distance(SIMD2(correctedPos.x, correctedPos.z), SIMD2(camPos.x, camPos.z))
             if dist < bestDist {
                 bestDist = dist
                 bestWP = wp
@@ -532,7 +535,7 @@ class UserARManager {
 
         for gateway in graph.gatewayWaypoints {
             let correctedPos = session.transform(gateway.simdPosition)
-            let dist = simd_distance(camPos, correctedPos)
+            let dist = simd_distance(SIMD2(camPos.x, camPos.z), SIMD2(correctedPos.x, correctedPos.z))
             guard dist < gatewayProximityThreshold else { continue }
 
             // Find the cross-zone edge that uses this gateway
@@ -669,7 +672,7 @@ class UserARManager {
                 graph.getWaypoint(byID: wpID)?.simdPosition
                     ?? mergedGraph.getWaypoint(byID: wpID)?.simdPosition
             }
-            pathRenderer.renderPath(positions: positions, correctionTransform: session.correctionTransform)
+            pathRenderer.renderPath(positions: positions)
         } else {
             pathRenderer.clearPath()
         }
@@ -680,7 +683,7 @@ class UserARManager {
             graph.getWaypoint(byID: wpID)?.simdPosition
                 ?? mergedGraph.getWaypoint(byID: wpID)?.simdPosition
         }
-        pathRenderer.renderPath(positions: positions, correctionTransform: session.correctionTransform)
+        pathRenderer.renderPath(positions: positions)
     }
 
     // MARK: - Arrival Detection
@@ -695,8 +698,8 @@ class UserARManager {
             if let dest = graph.getWaypoint(byID: destID) {
                 // Destination is in the active zone — check arrival directly
                 let correctedPos = session.transform(dest.simdPosition)
-                distanceToDestination = simd_distance(camPos, correctedPos)
-                if distanceToDestination < 2.0 {
+                distanceToDestination = simd_distance(SIMD2(camPos.x, camPos.z), SIMD2(correctedPos.x, correctedPos.z))
+                if distanceToDestination < 0.8 {
                     pathRenderer.clearPath()
                     navigationState = .idle
                     navigationPath = []
@@ -711,13 +714,14 @@ class UserARManager {
                 updateDistanceToSegmentEnd(camPos: camPos)
             }
 
-        case .touring(let stopIndex):
-            guard stopIndex < tourStops.count else { return }
-            let stop = tourStops[stopIndex]
-            let correctedPos = session.transform(stop.simdPosition)
-            let dist = simd_distance(camPos, correctedPos)
-            if dist < 2.0 {
-                advanceToNextTourStop()
+        case .touring(let stopID):
+            if let destination = destinationWaypoint, destination.id == stopID {
+                let correctedPos = session.transform(destination.simdPosition)
+                let dist = simd_distance(SIMD2(camPos.x, camPos.z), SIMD2(correctedPos.x, correctedPos.z))
+                if dist < 0.8 {
+                    visitedTourIDs.insert(stopID)
+                    advanceToNextTourStop()
+                }
             }
 
         case .idle:
@@ -736,63 +740,80 @@ class UserARManager {
             return
         }
         let correctedPos = session.transform(lastWP.simdPosition)
-        distanceToDestination = simd_distance(camPos, correctedPos)
+        distanceToDestination = simd_distance(SIMD2(camPos.x, camPos.z), SIMD2(correctedPos.x, correctedPos.z))
     }
 
     // MARK: - Tour Mode
 
     func startTour() {
-        guard let tourPath = graph.tourPath,
-              tourPath.orderedWaypointIDs.count >= 2 else {
-            session.status = "No tour path configured"
+        guard let tourPath = activeTourPath, !tourPath.orderedWaypointIDs.isEmpty else {
+            session.status = "No tour defined"
+            return
+        }
+
+        let candidates = tourPath.orderedWaypointIDs.filter { mergedGraph.getWaypoint(byID: $0) != nil }
+        guard !candidates.isEmpty else {
+            session.status = "Tour waypoints not found in graph"
             return
         }
 
         arrivedMessage = nil
-        tourStops = tourPath.orderedWaypointIDs.compactMap { graph.getWaypoint(byID: $0) }
-        currentTourStopIndex = 0
-        navigationState = .touring(stopIndex: 0)
+        tourCandidateIDs = candidates
+        visitedTourIDs = []
 
-        navigateToTourStop(0)
-        session.status = "Tour: \(tourPath.name) — stop 1/\(tourStops.count)"
+        session.status = "Tour: \(tourPath.name) — \(candidates.count) stops"
+        advanceToNextTourStop()
     }
 
-    private func navigateToTourStop(_ index: Int) {
-        guard index < tourStops.count else {
+    private func advanceToNextTourStop() {
+        let unvisited = tourCandidateIDs.filter { !visitedTourIDs.contains($0) }
+        guard !unvisited.isEmpty else {
             completeTour()
             return
         }
 
-        let stop = tourStops[index]
-        destinationWaypoint = stop
+        guard let source = nearestLocation else {
+            session.status = "Waiting for your location..."
+            return
+        }
 
-        // Find path from current nearest location to this tour stop
-        if let source = nearestLocation,
-           source.id != stop.id,
-           let path = Dijkstra.shortestPath(in: graph, from: source.id, to: stop.id) {
-            renderNavigationPath(path)
-            navigationPath = path
-        } else {
-            // Already at this stop or no path — try next
-            if let source = nearestLocation, source.id == stop.id {
-                advanceToNextTourStop()
-                return
+        guard !mergedGraph.waypoints.isEmpty else {
+            session.status = "Map data still loading — try again in a moment"
+            return
+        }
+
+        var bestID: UUID?
+        var bestPath: [UUID] = []
+        var bestDist: Double = .infinity
+
+        let paths = Dijkstra.shortestPaths(in: mergedGraph, from: source.id)
+
+        for id in unvisited {
+            if id == source.id {
+                bestID = id
+                bestPath = [id]
+                bestDist = 0
+                break
             }
-            pathRenderer.clearPath()
-            navigationPath = []
+            if let d = paths.dist[id], d < bestDist {
+                bestDist = d
+                bestID = id
+                bestPath = Dijkstra.reconstructPath(prev: paths.prev, from: source.id, to: id) ?? []
+            }
         }
 
-        session.status = "Tour stop \(index + 1)/\(tourStops.count): \(stop.label)"
-    }
-
-    private func advanceToNextTourStop() {
-        currentTourStopIndex += 1
-        if currentTourStopIndex >= tourStops.count {
+        guard let targetID = bestID,
+              let stop = mergedGraph.getWaypoint(byID: targetID) else {
             completeTour()
-        } else {
-            navigationState = .touring(stopIndex: currentTourStopIndex)
-            navigateToTourStop(currentTourStopIndex)
+            return
         }
+
+        navigationState = .touring(stopID: targetID)
+        destinationWaypoint = stop
+        renderNavigationPath(bestPath)
+        navigationPath = bestPath
+        
+        session.status = "Tour stop \(visitedTourIDs.count + 1)/\(tourCandidateIDs.count): \(stop.label)"
     }
 
     private func completeTour() {
@@ -806,8 +827,8 @@ class UserARManager {
 
     func cancelTour() {
         navigationState = .idle
-        tourStops = []
-        currentTourStopIndex = 0
+        tourCandidateIDs = []
+        visitedTourIDs = []
         destinationWaypoint = nil
         navigationPath = []
         arrivedMessage = nil

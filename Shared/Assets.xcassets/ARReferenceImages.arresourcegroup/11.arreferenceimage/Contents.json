@@ -1,0 +1,16 @@
+{
+  "images" : [
+    {
+      "filename" : "11.png",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  },
+  "properties" : {
+    "unit" : "centimeters",
+    "width" : 18.100000000000001
+  }
+}
