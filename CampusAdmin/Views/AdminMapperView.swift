@@ -18,11 +18,8 @@ struct AdminMapperView: View {
 
     private enum Layout {
 
-        static let bottomBarWidth: CGFloat = 190
-
-        static let bottomBarHeight: CGFloat = 68
-
         static let bottomBarBottomPadding: CGFloat = 8
+        static let toolsButtonSize: CGFloat = 54
 
         static let topHorizontalPadding: CGFloat = 16
 
@@ -91,14 +88,8 @@ struct AdminMapperView: View {
 
         }
 
-        .sheet(isPresented: $showMoreSheet) {
-
+        .fullScreenCover(isPresented: $showMoreSheet) {
             moreSheet
-
-                .presentationDetents([.medium, .large])
-
-                .presentationDragIndicator(.visible)
-
         }
 
         .sheet(isPresented: $showRecordingSheet) {
@@ -145,10 +136,8 @@ struct AdminMapperView: View {
 
         }
 
-        .sheet(isPresented: $showZoneSheet) {
-
+        .fullScreenCover(isPresented: $showZoneSheet) {
             zoneSheet
-
         }
 
         .sheet(isPresented: $showLinkZonesSheet) {
@@ -401,9 +390,7 @@ struct AdminMapperView: View {
 
         HStack(alignment: .bottom, spacing: 12) {
 
-            // Main navigation: intentionally only Zone + More.
             HStack(spacing: 0) {
-
                 bottomTabButton(
                     title: "Zone",
                     icon: "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left",
@@ -420,16 +407,40 @@ struct AdminMapperView: View {
                     showMoreSheet = true
                 }
             }
-            .frame(
-                width: Layout.bottomBarWidth,
-                height: Layout.bottomBarHeight
-            )
+            .padding(4)
             .glassEffect(.regular, in: Capsule())
+//            .padding(4)
+//            .glassEffect(
+//                .regular,
+//                in: Capsule()
+//            )
 
             Spacer(minLength: 0)
 
-            // Independent mapping tools capsule.
-            toolsButton
+            if shouldShowUndo {
+
+                Button {
+                    adminManager.undoLastWaypoint()
+                } label: {
+
+                    HStack(spacing: 7) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 15, weight: .semibold))
+
+                        Text("Undo")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 15)
+                    .frame(height: 48)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: Capsule())
+                .transition(.scale.combined(with: .opacity))
+            }
+
+            toolsControl
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
@@ -437,199 +448,159 @@ struct AdminMapperView: View {
         .overlay(alignment: .bottomTrailing) {
 
             if showToolsSheet {
-
                 toolsPanel
                     .padding(.trailing, 16)
                     .padding(
                         .bottom,
-                        Layout.bottomBarHeight
+                        Layout.toolsButtonSize
                         + Layout.bottomBarBottomPadding
-                        + 10
+                        + 12
                     )
-                    .transition(
-                        .move(edge: .bottom)
-                        .combined(with: .opacity)
-                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(10)
             }
         }
         .animation(.snappy(duration: 0.25), value: showToolsSheet)
+        .animation(.snappy(duration: 0.25), value: shouldShowUndo)
     }
 
-    private var toolsButton: some View {
+    private var shouldShowUndo: Bool {
+        adminManager.mode == .place
+        && !adminManager.graph.waypoints.isEmpty
+    }
+
+    private var toolsControl: some View {
 
         Button {
             showToolsSheet.toggle()
         } label: {
 
-            HStack(spacing: 8) {
-
-                Image(systemName: "wrench.and.screwdriver")
-                    .font(.system(size: 17, weight: .semibold))
-
-                Text("Tools")
-                    .font(.system(size: 14, weight: .semibold))
-            }
+            Image(
+                systemName: showToolsSheet
+                    ? "xmark"
+                    : "wrench.and.screwdriver"
+            )
+            .font(.system(size: 18, weight: .semibold))
             .foregroundStyle(.primary)
-            .padding(.horizontal, 18)
-            .frame(height: Layout.bottomBarHeight)
-            .contentShape(Capsule())
+            .frame(
+                width: Layout.toolsButtonSize,
+                height: Layout.toolsButtonSize
+            )
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular, in: Capsule())
-        .accessibilityLabel("Mapping Tools")
+        .glassEffect(.regular, in: Circle())
+        .accessibilityLabel(
+            showToolsSheet
+                ? "Close Mapping Tools"
+                : "Mapping Tools"
+        )
     }
 
     private var toolsPanel: some View {
 
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(spacing: 0) {
 
-            HStack {
-
-                VStack(alignment: .leading, spacing: 2) {
-
-                    Text("Mapping Tools")
-                        .font(.system(size: 16, weight: .semibold))
-
-                    Text("Tools used while mapping the area")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    showToolsSheet = false
-                } label: {
-
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular, in: Circle())
+            toolMenuButton(
+                title: "Location",
+                icon: "mappin.circle.fill",
+                isActive:
+                    adminManager.mode == .place
+                    && adminManager.selectedType == .location
+            ) {
+                adminManager.mode = .place
+                adminManager.selectedType = .location
+                isFocusedMode = true
+                showToolsSheet = false
             }
 
-            HStack(spacing: 8) {
+            toolMenuDivider
 
-                toolActionButton(
-                    title: "Location",
-                    icon: "mappin.circle.fill",
-                    isActive:
-                        adminManager.mode == .place
-                        && adminManager.selectedType == .location
-                ) {
-
-                    adminManager.mode = .place
-                    adminManager.selectedType = .location
-                    isFocusedMode = true
-                    showToolsSheet = false
-                }
-
-                toolActionButton(
-                    title: "Anchor",
-                    icon: "anchor",
-                    isActive:
-                        adminManager.mode == .place
-                        && adminManager.selectedType == .anchor
-                ) {
-
-                    adminManager.mode = .place
-                    adminManager.selectedType = .anchor
-                    isFocusedMode = true
-                    showToolsSheet = false
-                }
-
-                toolActionButton(
-                    title: "Gateway",
-                    icon: "door.left.hand.open",
-                    isActive:
-                        adminManager.mode == .place
-                        && adminManager.selectedType == .gateway
-                ) {
-
-                    adminManager.mode = .place
-                    adminManager.selectedType = .gateway
-                    isFocusedMode = true
-                    showToolsSheet = false
-                }
+            toolMenuButton(
+                title: "Anchor",
+                icon: "pin",
+                isActive:
+                    adminManager.mode == .place
+                    && adminManager.selectedType == .anchor
+            ) {
+                adminManager.mode = .place
+                adminManager.selectedType = .anchor
+                isFocusedMode = true
+                showToolsSheet = false
             }
 
-            HStack(spacing: 8) {
+            toolMenuDivider
 
-                toolActionButton(
-                    title: adminManager.isRecordingImage
-                        ? "Stop Image"
-                        : "Record",
-                    icon: adminManager.isRecordingImage
-                        ? "stop.circle.fill"
-                        : "camera.viewfinder",
-                    isActive: adminManager.isRecordingImage
-                ) {
+            toolMenuButton(
+                title: "Gateway",
+                icon: "door.left.hand.open",
+                isActive:
+                    adminManager.mode == .place
+                    && adminManager.selectedType == .gateway
+            ) {
+                adminManager.mode = .place
+                adminManager.selectedType = .gateway
+                isFocusedMode = true
+                showToolsSheet = false
+            }
 
-                    if adminManager.isRecordingImage {
-                        adminManager.cancelRecordingImage()
-                    } else {
-                        adminManager.startRecordingImage()
-                    }
+            toolMenuDivider
 
-                    showToolsSheet = false
+            toolMenuButton(
+                title: adminManager.isRecordingImage
+                    ? "Stop Image"
+                    : "Record Image",
+                icon: adminManager.isRecordingImage
+                    ? "stop.circle.fill"
+                    : "camera.viewfinder",
+                isActive: adminManager.isRecordingImage
+            ) {
+                if adminManager.isRecordingImage {
+                    adminManager.cancelRecordingImage()
+                } else {
+                    adminManager.startRecordingImage()
                 }
+                showToolsSheet = false
+            }
 
-                toolActionButton(
-                    title: "Connect",
-                    icon: "point.3.connected.trianglepath.dotted",
-                    isActive: adminManager.mode == .connect
-                ) {
+            toolMenuDivider
 
-                    adminManager.mode = .connect
+            toolMenuButton(
+                title: "Connect",
+                icon: "point.3.connected.trianglepath.dotted",
+                isActive: adminManager.mode == .connect
+            ) {
+                adminManager.mode = .connect
+                isFocusedMode = true
+                showToolsSheet = false
+            }
+
+            toolMenuDivider
+
+            toolMenuButton(
+                title: adminManager.isRecordingPath
+                    ? "Stop Walking"
+                    : "Walk / Record Path",
+                icon: adminManager.isRecordingPath
+                    ? "stop.circle.fill"
+                    : "figure.walk",
+                isActive: adminManager.isRecordingPath
+            ) {
+                if adminManager.isRecordingPath {
+                    adminManager.stopPathRecording()
+                } else {
+                    adminManager.mode = .recordPath
+                    adminManager.startPathRecording()
                     isFocusedMode = true
-                    showToolsSheet = false
                 }
-
-                toolActionButton(
-                    title: adminManager.isRecordingPath
-                        ? "Stop Walk"
-                        : "Walk",
-                    icon: adminManager.isRecordingPath
-                        ? "stop.circle.fill"
-                        : "figure.walk",
-                    isActive: adminManager.isRecordingPath
-                ) {
-
-                    if adminManager.isRecordingPath {
-                        adminManager.stopPathRecording()
-                    } else {
-                        adminManager.mode = .recordPath
-                        adminManager.startPathRecording()
-                        isFocusedMode = true
-                    }
-
-                    showToolsSheet = false
-                }
+                showToolsSheet = false
             }
-
-            Button {
-
-                adminManager.undoLastWaypoint()
-
-            } label: {
-
-                Label("Undo Last", systemImage: "arrow.uturn.backward")
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-            }
-            .buttonStyle(.plain)
-            .disabled(adminManager.graph.waypoints.isEmpty)
-            .opacity(
-                adminManager.graph.waypoints.isEmpty ? 0.45 : 1
-            )
-            .glassEffect(.regular, in: Capsule())
         }
-        .padding(14)
-        .frame(width: 330)
+        .frame(width: 190)
+        .background(
+            Color.white.opacity(0.92),
+            in: RoundedRectangle(cornerRadius: 24)
+        )
         .glassEffect(
             .regular,
             in: RoundedRectangle(cornerRadius: 24)
@@ -637,7 +608,14 @@ struct AdminMapperView: View {
         .shadow(radius: 18, y: 8)
     }
 
-    private func toolActionButton(
+    private var toolMenuDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.08))
+            .frame(height: 0.5)
+            .padding(.horizontal, 14)
+    }
+
+    private func toolMenuButton(
         title: String,
         icon: String,
         isActive: Bool = false,
@@ -646,31 +624,34 @@ struct AdminMapperView: View {
 
         Button(action: action) {
 
-            VStack(spacing: 5) {
+            HStack(spacing: 13) {
 
                 Image(systemName: icon)
                     .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(
+                        isActive ? Color.blue : Color.primary
+                    )
+                    .frame(width: 28)
 
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .lineLimit(1)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(
+                        isActive ? Color.blue : Color.primary
+                    )
+
+                Spacer()
+
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.blue)
+                }
             }
-            .foregroundStyle(
-                isActive ? Color.blue : Color.primary
-            )
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
             .frame(height: 54)
-            .contentShape(
-                RoundedRectangle(cornerRadius: 15)
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(
-            isActive
-                ? Color.blue.opacity(0.12)
-                : Color.primary.opacity(0.045),
-            in: RoundedRectangle(cornerRadius: 15)
-        )
     }
 
     private func bottomTabButton(
@@ -679,38 +660,26 @@ struct AdminMapperView: View {
         isPrimary: Bool,
         action: @escaping () -> Void
     ) -> some View {
-
         Button(action: action) {
-
-            VStack(spacing: 3) {
-
-                Image(systemName: icon)
-                    .font(
-                        .system(
-                            size: isPrimary ? 22 : 19,
-                            weight: isPrimary ? .semibold : .medium
-                        )
+            Image(systemName: icon)
+                .font(
+                    .system(
+                        size: 18,
+                        weight: isPrimary ? .semibold : .medium
                     )
-
-                Text(title)
-                    .font(
-                        .system(
-                            size: 11,
-                            weight: isPrimary ? .semibold : .medium
-                        )
-                    )
-            }
-            .foregroundStyle(
-                isPrimary ? Color.blue : Color.primary
-            )
-            .frame(maxWidth: .infinity)
-            .frame(height: 68)
-            .contentShape(Rectangle())
+                )
+                .foregroundStyle(
+                    isPrimary ? Color.blue : Color.primary
+                )
+                .frame(
+                    width: Layout.toolsButtonSize,
+                    height: Layout.toolsButtonSize
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
     }
-
     // MARK: - More Menu
 
     private var moreSheet: some View {
@@ -932,12 +901,7 @@ struct AdminMapperView: View {
             }
 
         }
-
-        .presentationDetents([.medium, .large])
-
-        .presentationDragIndicator(.visible)
-
-        .presentationBackground(.clear)
+        .presentationBackground(.white)
 
     }
 
