@@ -663,6 +663,42 @@ class AdminARManager: NSObject {
         return CampusGraph.from(jsonData: data)
     }
 
+    /// Applies an offline edit to exactly one zone and returns the saved graph.
+    /// Keeping graph writes ordered prevents an earlier background save from
+    /// overwriting a later preview edit.
+    @discardableResult
+    func editGraphForZone(_ zoneID: UUID, _ edit: (inout CampusGraph) -> Void) -> CampusGraph? {
+        guard zoneManifest.zone(byID: zoneID) != nil else { return nil }
+        var edited: CampusGraph
+        if currentZone?.id == zoneID {
+            edited = graph
+        } else {
+            guard let stored = loadGraphForZone(zoneID) else { return nil }
+            edited = stored
+        }
+        edit(&edited)
+        edited.buildIndices()
+        guard let data = edited.jsonData else { return nil }
+        let url = session.zonesDir.appendingPathComponent(zoneID.uuidString).appendingPathComponent("graph.json")
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return nil }
+        if currentZone?.id == zoneID {
+            graph = edited
+            if session.isReady { restoreMarkers() }
+        }
+        return edited
+    }
+
+    func deleteWaypointForPreview(_ id: UUID, zoneID: UUID) -> CampusGraph? {
+        guard let result = editGraphForZone(zoneID, { $0.removeWaypoint(id) }) else { return nil }
+        let oldCount = zoneManifest.crossZoneEdges.count
+        zoneManifest.crossZoneEdges.removeAll {
+            ($0.fromZoneID == zoneID && $0.fromWaypointID == id) ||
+            ($0.toZoneID == zoneID && $0.toWaypointID == id)
+        }
+        if zoneManifest.crossZoneEdges.count != oldCount { saveManifest() }
+        return result
+    }
+
     /// Returns all boundary-eligible waypoints (locations) across all zones for cross-zone linking.
     func allLocationWaypoints() -> [(zone: Zone, waypoint: Waypoint)] {
         // Save current graph first
@@ -767,11 +803,8 @@ class AdminARManager: NSObject {
         let dir = session.zonesDir
         let url = session.manifestURL
         guard let data = zoneManifest.jsonData else { return }
-
-        Task.detached(priority: .background) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 
     private func loadManifest() {
@@ -783,16 +816,11 @@ class AdminARManager: NSObject {
     func saveGraph() {
         let activeZoneID = session.activeZoneID
         let url = session.graphURL
-        let dir = session.zonesDir
         guard let data = graph.jsonData else { return }
-
-        Task.detached(priority: .background) {
-            if let zoneID = activeZoneID {
-                let zoneDir = dir.appendingPathComponent(zoneID.uuidString)
-                try? FileManager.default.createDirectory(at: zoneDir, withIntermediateDirectories: true)
-            }
-            try? data.write(to: url, options: .atomic)
+        if let activeZoneID {
+            session.ensureZoneDirectory(for: activeZoneID)
         }
+        try? data.write(to: url, options: .atomic)
     }
 
     private func loadGraph() {

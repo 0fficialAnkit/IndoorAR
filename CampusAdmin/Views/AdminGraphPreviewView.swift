@@ -12,6 +12,11 @@ struct AdminGraphPreviewView: View {
     @State private var tilt = 0.8
     @State private var selectedWaypointID: UUID?
     @State private var selectedEdgeID: UUID?
+    @State private var editingWaypoint: Waypoint?
+    @State private var editingEdge: Edge?
+    @State private var deleteWaypointID: UUID?
+    @State private var deleteEdgeID: UUID?
+    @State private var saveFailed = false
 
     var body: some View {
         NavigationStack {
@@ -70,6 +75,56 @@ struct AdminGraphPreviewView: View {
             .navigationTitle("Graph Preview")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .sheet(item: $editingWaypoint) { waypoint in
+            PreviewWaypointEditor(waypoint: waypoint) { updated in
+                guard let zoneID = selectedZoneID else { return }
+                graph = adminManager.editGraphForZone(zoneID) { $0.updateWaypoint(updated) }
+                saveFailed = graph == nil
+            }
+        }
+        .sheet(item: $editingEdge) { edge in
+            if let graph {
+                PreviewEdgeEditor(edge: edge, graph: graph) { updated in
+                    guard let zoneID = selectedZoneID else { return }
+                    self.graph = adminManager.editGraphForZone(zoneID) { graph in
+                        guard let index = graph.edges.firstIndex(where: { $0.id == updated.id }) else { return }
+                        graph.edges[index] = updated
+                    }
+                    saveFailed = self.graph == nil
+                }
+            }
+        }
+        .alert("Delete node?", isPresented: Binding(
+            get: { deleteWaypointID != nil }, set: { if !$0 { deleteWaypointID = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                guard let zoneID = selectedZoneID, let id = deleteWaypointID else { return }
+                graph = adminManager.deleteWaypointForPreview(id, zoneID: zoneID)
+                saveFailed = graph == nil
+                selectedWaypointID = nil
+                deleteWaypointID = nil
+            }
+            Button("Cancel", role: .cancel) { deleteWaypointID = nil }
+        } message: {
+            Text("Connected edges, tour stops, and cross-zone links using this node will also be removed.")
+        }
+        .alert("Delete edge?", isPresented: Binding(
+            get: { deleteEdgeID != nil }, set: { if !$0 { deleteEdgeID = nil } }
+        )) {
+            Button("Delete", role: .destructive) {
+                guard let zoneID = selectedZoneID, let id = deleteEdgeID else { return }
+                graph = adminManager.editGraphForZone(zoneID) { $0.removeEdge(id) }
+                saveFailed = graph == nil
+                selectedEdgeID = nil
+                deleteEdgeID = nil
+            }
+            Button("Cancel", role: .cancel) { deleteEdgeID = nil }
+        } message: {
+            Text("This removes the connection between its two nodes.")
+        }
+        .alert("Could not save graph", isPresented: $saveFailed) {
+            Button("OK", role: .cancel) { loadSelectedZone() }
+        }
         .onAppear {
             if selectedZoneID == nil { selectedZoneID = adminManager.currentZone?.id }
             loadSelectedZone()
@@ -81,7 +136,7 @@ struct AdminGraphPreviewView: View {
         selectedWaypointID = nil
         selectedEdgeID = nil
         guard let selectedZoneID else { graph = nil; return }
-        // The active graph may contain edits whose background save has not finished.
+        // The active graph can contain edits made after the last disk read.
         graph = selectedZoneID == adminManager.currentZone?.id
             ? adminManager.graph
             : adminManager.loadGraphForZone(selectedZoneID)
@@ -133,12 +188,41 @@ struct AdminGraphPreviewView: View {
             if let id = selectedWaypointID, let waypoint = graph.getWaypoint(byID: id) {
                 Text(waypoint.label).font(.headline)
                 Text("\(waypoint.type.rawValue.capitalized) · height \(waypoint.y, specifier: "%.2f") m · \(graph.edges(for: id).count) edges")
+                HStack {
+                    Button("Edit Node") { editingWaypoint = waypoint }
+                    Spacer()
+                    Button("Delete Node", role: .destructive) { deleteWaypointID = id }
+                }
             } else if let id = selectedEdgeID, let edge = graph.edges.first(where: { $0.id == id }) {
                 Text("\(graph.getWaypoint(byID: edge.fromID)?.label ?? "?") ↔ \(graph.getWaypoint(byID: edge.toID)?.label ?? "?")").font(.headline)
                 Text("Length \(edge.weight, specifier: "%.2f") m")
+                let fromHeight = graph.getWaypoint(byID: edge.fromID)?.y ?? 0
+                let toHeight = graph.getWaypoint(byID: edge.toID)?.y ?? 0
+                Text("Height change \(toHeight - fromHeight, specifier: "%+.2f") m")
+                HStack {
+                    Button("Edit Edge") { editingEdge = edge }
+                    Spacer()
+                    Button("Delete Edge", role: .destructive) { deleteEdgeID = id }
+                }
             } else {
                 Text("\(graph.waypoints.count) nodes · \(graph.edges.count) edges")
-                Text("Tap a node or edge to inspect it.").foregroundStyle(.secondary)
+                Text(GraphValidator.isFullyConnected(graph) ? "Connected graph" : "Disconnected graph")
+                    .foregroundStyle(GraphValidator.isFullyConnected(graph) ? .green : .orange)
+            }
+            HStack {
+                Menu("Nodes") {
+                    ForEach(graph.waypoints) { node in
+                        Button(node.label) { selectedWaypointID = node.id; selectedEdgeID = nil }
+                    }
+                }
+                Spacer()
+                Menu("Edges") {
+                    ForEach(graph.edges) { edge in
+                        Button("\(graph.getWaypoint(byID: edge.fromID)?.label ?? "?") ↔ \(graph.getWaypoint(byID: edge.toID)?.label ?? "?")") {
+                            selectedEdgeID = edge.id; selectedWaypointID = nil
+                        }
+                    }
+                }
             }
         }
         .font(.subheadline)
