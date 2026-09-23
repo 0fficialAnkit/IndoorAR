@@ -46,6 +46,8 @@ struct AdminMapperView: View {
     @State private var showNewZoneAlert = false
 
     @State private var newZoneName = ""
+    @State private var showNewLocationAlert = false
+    @State private var newLocationName = ""
 
     @State private var showLinkZonesSheet = false
 
@@ -188,6 +190,19 @@ struct AdminMapperView: View {
 
             Text("This will delete all zones, waypoints, edges, and saved world maps.")
 
+        }
+
+        .alert("Start New Location", isPresented: $showNewLocationAlert) {
+            TextField("Location name", text: $newLocationName)
+            Button("Start Mapping") {
+                let name = newLocationName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                adminManager.startNewLocation(name: name)
+                newLocationName = ""
+            }
+            Button("Cancel", role: .cancel) { newLocationName = "" }
+        } message: {
+            Text("Creates a separate zone and starts a fresh AR mapping session.")
         }
 
         .fileImporter(
@@ -1842,6 +1857,15 @@ struct AdminMapperView: View {
                 }
 
                 Section {
+
+                    Button {
+                        showZoneSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            showNewLocationAlert = true
+                        }
+                    } label: {
+                        Label("Start New Location", systemImage: "location.north.line")
+                    }
 
                     Button {
 

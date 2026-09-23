@@ -442,6 +442,26 @@ class AdminARManager: NSObject {
         }
     }
 
+    /// A new location must have a new authored coordinate frame and zone ID.
+    /// Starting it in the current zone would mix waypoints from unrelated AR sessions.
+    func startNewLocation(name: String) {
+        if isRecordingPath { stopPathRecording() }
+        cancelEdgeSelection()
+        if currentZone != nil { saveGraph() }
+        pathRenderer.clearAll()
+        session.removeAllMarkers()
+        let zone = Zone(name: name)
+        zoneManifest.addZone(zone)
+        currentZone = zone
+        session.activeZoneID = zone.id
+        session.skipWorldMap = false
+        session.ensureZoneDirectory(for: zone.id)
+        graph = CampusGraph()
+        saveManifest()
+        saveGraph()
+        session.runSession()
+    }
+
     func switchZone(_ zone: Zone) {
         // Save current zone's data before switching (only if a zone is active)
         if currentZone != nil, session.activeZoneID != nil {
