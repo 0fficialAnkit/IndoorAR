@@ -10,6 +10,11 @@ import SwiftUI
 
 import UniformTypeIdentifiers
 
+private enum AdminScreenMode: String, CaseIterable {
+    case map = "Map"
+    case preview = "Preview"
+}
+
 struct AdminMapperView: View {
 
     // MARK: - Layout Constants
@@ -65,6 +70,7 @@ struct AdminMapperView: View {
     @State private var showAdvancedSheet = false
 
     @State private var isFocusedMode = false
+    @State private var screenMode: AdminScreenMode = .map
 
     var body: some View {
 
@@ -74,9 +80,31 @@ struct AdminMapperView: View {
 
                 .ignoresSafeArea()
 
+            if screenMode == .preview {
+                AdminGraphPreviewView(adminManager: adminManager)
+                    .background(.regularMaterial)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+
             VStack(spacing: 0) {
 
-                compactStatusBar
+                Picker("Workspace", selection: $screenMode) {
+                    ForEach(AdminScreenMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .onChange(of: screenMode) { _, mode in
+                    if mode == .preview {
+                        if adminManager.isRecordingPath { adminManager.stopPathRecording() }
+                        adminManager.cancelEdgeSelection()
+                        showToolsSheet = false
+                    }
+                }
+
+                if screenMode == .map { compactStatusBar }
 
                 Spacer(minLength: 0)
 
@@ -86,7 +114,7 @@ struct AdminMapperView: View {
 
         .safeAreaInset(edge: .bottom, spacing: 0) {
 
-            mainControls
+            if screenMode == .map { mainControls }
 
         }
 
