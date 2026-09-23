@@ -1692,7 +1692,7 @@ struct AdminMapperView: View {
 
                 Section {
 
-                    Text("Share the zone bundle folder to the User app. It contains all zones with their graphs, world maps, and the manifest.")
+                    Text("Export the zone bundle folder with its graphs, world maps, and manifest for use by a navigation app.")
 
                         .font(.caption)
 
