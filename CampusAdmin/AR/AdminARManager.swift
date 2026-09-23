@@ -132,6 +132,7 @@ class AdminARManager: NSObject {
         if let first = zoneManifest.zones.first {
             currentZone = first
             session.activeZoneID = first.id
+            session.skipWorldMap = (first.localizationMode == .imageAnchorOnly)
             session.ensureZoneDirectory(for: first.id)
         }
         loadGraph()

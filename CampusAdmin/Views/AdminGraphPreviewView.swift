@@ -10,6 +10,7 @@ struct AdminGraphPreviewView: View {
     @State private var spatial = false
     @State private var yaw = 0.0
     @State private var tilt = 0.8
+    @State private var zoom = 1.0
     @State private var selectedWaypointID: UUID?
     @State private var selectedEdgeID: UUID?
     @State private var editingWaypoint: Waypoint?
@@ -38,6 +39,13 @@ struct AdminGraphPreviewView: View {
                             Text("Spatial").tag(true)
                         }
                         .pickerStyle(.segmented)
+                        .padding(.horizontal)
+
+                        HStack {
+                            Text("Zoom")
+                            Slider(value: $zoom, in: 0.5 ... 3)
+                        }
+                        .font(.caption)
                         .padding(.horizontal)
 
                         if graph.waypoints.isEmpty {
@@ -144,7 +152,7 @@ struct AdminGraphPreviewView: View {
 
     private func graphCanvas(_ graph: CampusGraph) -> some View {
         GeometryReader { geometry in
-            let projection = GraphProjection(graph: graph, size: geometry.size, spatial: spatial, yaw: yaw, tilt: tilt)
+            let projection = GraphProjection(graph: graph, size: geometry.size, spatial: spatial, yaw: yaw, tilt: tilt, zoom: zoom)
             Canvas { context, _ in
                 for edge in graph.edges {
                     guard let from = graph.getWaypoint(byID: edge.fromID),
@@ -153,6 +161,12 @@ struct AdminGraphPreviewView: View {
                     path.move(to: projection.point(from))
                     path.addLine(to: projection.point(to))
                     context.stroke(path, with: .color(edge.id == selectedEdgeID ? .orange : .green), lineWidth: edge.id == selectedEdgeID ? 4 : 2)
+                    let rise = to.y - from.y
+                    if abs(rise) >= 0.5 {
+                        let a = projection.point(from), b = projection.point(to)
+                        context.draw(Text(String(format: "%+.1fm", rise)).font(.caption2).foregroundStyle(.orange),
+                                     at: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 10))
+                    }
                 }
                 for waypoint in graph.waypoints {
                     let point = projection.point(waypoint)
@@ -161,6 +175,10 @@ struct AdminGraphPreviewView: View {
                     context.fill(Path(ellipseIn: CGRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2)), with: .color(color))
                     if waypoint.type != .anchor {
                         context.draw(Text(waypoint.label).font(.caption2), at: CGPoint(x: point.x, y: point.y - 14), anchor: .bottom)
+                    }
+                    if abs(waypoint.y) >= 0.5 {
+                        context.draw(Text(String(format: "h %+.1fm", waypoint.y)).font(.caption2).foregroundStyle(.secondary),
+                                     at: CGPoint(x: point.x, y: point.y + 12), anchor: .top)
                     }
                 }
             }
@@ -255,14 +273,14 @@ private struct GraphProjection {
     let center: CGPoint
     let scale: CGFloat
 
-    init(graph: CampusGraph, size: CGSize, spatial: Bool, yaw: Double, tilt: Double) {
+    init(graph: CampusGraph, size: CGSize, spatial: Bool, yaw: Double, tilt: Double, zoom: Double) {
         self.size = size; self.spatial = spatial; self.yaw = yaw; self.tilt = tilt
         let points = graph.waypoints.map { Self.rawPoint($0, spatial: spatial, yaw: yaw, tilt: tilt) }
         let xs = points.map(\.x), ys = points.map(\.y)
         let minX = xs.min() ?? 0, maxX = xs.max() ?? 0
         let minY = ys.min() ?? 0, maxY = ys.max() ?? 0
         center = CGPoint(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
-        scale = min((size.width - 60) / max(maxX - minX, 1), (size.height - 60) / max(maxY - minY, 1))
+        scale = min((size.width - 60) / max(maxX - minX, 1), (size.height - 60) / max(maxY - minY, 1)) * CGFloat(zoom)
     }
 
     func point(_ waypoint: Waypoint) -> CGPoint {
