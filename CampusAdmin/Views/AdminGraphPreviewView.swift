@@ -20,19 +20,11 @@ struct AdminGraphPreviewView: View {
     @State private var saveFailed = false
 
     var body: some View {
-        NavigationStack {
+//        NavigationStack {
             VStack(spacing: 12) {
                 if adminManager.zoneManifest.zones.isEmpty {
                     ContentUnavailableView("No saved zones", systemImage: "map", description: Text("Create and map a zone first."))
                 } else {
-                    Picker("Zone", selection: $selectedZoneID) {
-                        Text("Select a zone").tag(UUID?.none)
-                        ForEach(adminManager.zoneManifest.zones) { zone in
-                            Text(zone.name).tag(Optional(zone.id))
-                        }
-                    }
-                    .padding(.horizontal)
-
                     if let graph {
                         Picker("View", selection: $spatial) {
                             Text("Top-down").tag(false)
@@ -51,9 +43,29 @@ struct AdminGraphPreviewView: View {
                         if graph.waypoints.isEmpty {
                             ContentUnavailableView("Empty graph", systemImage: "point.3.connected.trianglepath.dotted", description: Text("This zone has no saved waypoints."))
                         } else {
-                            graphCanvas(graph)
-                                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-                                .padding(.horizontal)
+                            ZStack(alignment: .topLeading) {
+
+                                graphCanvas(graph)
+                                    .background(
+                                        Color(uiColor: .secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 16)
+                                    )
+
+                                Text(
+                                    adminManager.zoneManifest.zones
+                                        .first(where: { $0.id == selectedZoneID })?.name
+                                    ?? "No Zone"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .glassEffect(.regular, in: Capsule())
+                                .padding(14)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal)
 
                             if spatial {
                                 HStack {
@@ -79,9 +91,7 @@ struct AdminGraphPreviewView: View {
                         ContentUnavailableView("Choose a zone", systemImage: "square.stack.3d.up", description: Text("Preview one saved zone at a time."))
                     }
                 }
-            }
-//            .navigationTitle("Graph Preview")
-//            .navigationBarTitleDisplayMode(.inline)
+//            }
         }
         .sheet(item: $editingWaypoint) { waypoint in
             PreviewWaypointEditor(waypoint: waypoint) { updated in
