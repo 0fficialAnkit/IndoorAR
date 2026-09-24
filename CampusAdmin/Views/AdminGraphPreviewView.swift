@@ -80,8 +80,8 @@ struct AdminGraphPreviewView: View {
                     }
                 }
             }
-            .navigationTitle("Graph Preview")
-            .navigationBarTitleDisplayMode(.inline)
+//            .navigationTitle("Graph Preview")
+//            .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(item: $editingWaypoint) { waypoint in
             PreviewWaypointEditor(waypoint: waypoint) { updated in

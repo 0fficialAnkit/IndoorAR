@@ -90,9 +90,6 @@
 					AA000040000000000000000A = {
 						CreatedOnToolsVersion = 26.2;
 					};
-					AA000041000000000000000A = {
-						CreatedOnToolsVersion = 26.2;
-					};
 				};
 			};
 			buildConfigurationList = AA000071000000000000000A /* Build configuration list for PBXProject "GUTest" */;

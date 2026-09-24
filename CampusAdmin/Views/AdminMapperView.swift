@@ -452,11 +452,7 @@ struct AdminMapperView: View {
             }
             .padding(4)
             .glassEffect(.regular, in: Capsule())
-//            .padding(4)
-//            .glassEffect(
-//                .regular,
-//                in: Capsule()
-//            )
+
 
             Spacer(minLength: 0)
 
@@ -640,10 +636,6 @@ struct AdminMapperView: View {
             }
         }
         .frame(width: 190)
-        .background(
-            Color.white.opacity(0.92),
-            in: RoundedRectangle(cornerRadius: 24)
-        )
         .glassEffect(
             .regular,
             in: RoundedRectangle(cornerRadius: 24)
@@ -944,7 +936,9 @@ struct AdminMapperView: View {
             }
 
         }
-        .presentationBackground(.white)
+//        .presentationBackground(.white)
+//        .presentationBackground(.background)
+        .presentationBackground(Color(.systemBackground))
 
     }
 
