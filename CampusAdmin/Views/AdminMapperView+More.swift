@@ -19,6 +19,46 @@ extension AdminMapperView {
 
                 VStack(spacing: 14) {
 
+                    HStack(spacing: 14) {
+
+                        Image("AppLogo")
+
+                            .resizable()
+
+                            .scaledToFit()
+
+                            .frame(width: 52, height: 52)
+
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+                            .shadow(color: .black.opacity(0.12), radius: 5, x: 0, y: 2)
+
+                        VStack(alignment: .leading, spacing: 3) {
+
+                            Text("Campus Admin")
+
+                                .font(.system(size: 17, weight: .bold))
+
+                                .foregroundStyle(.primary)
+
+                            Text("Indoor & Outdoor AR Navigation")
+
+                                .font(.system(size: 12))
+
+                                .foregroundStyle(.secondary)
+
+                        }
+
+                        Spacer()
+
+                    }
+
+                    .padding(.horizontal, 16)
+
+                    .padding(.vertical, 14)
+
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+
                     // MARK: Main Actions
 
                     VStack(spacing: 10) {

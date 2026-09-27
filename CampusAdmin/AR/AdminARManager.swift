@@ -58,6 +58,10 @@ class AdminARManager: NSObject {
     var mode: AdminMode = .place
     var selectedType: WaypointType = .location
     var nextLabel: String = ""
+    var pendingPlacePosition: SIMD3<Float>?
+    var pendingPlaceType: WaypointType = .location
+    var pendingDefaultLabel: String = ""
+    var showNamePrompt: Bool = false
 
     // MARK: - Automation
 
@@ -89,7 +93,7 @@ class AdminARManager: NSObject {
     @ObservationIgnored private var breadcrumbTailPos: SIMD3<Float>?
 
     /// Minimum distance (m) to travel from the tail before dropping the next anchor.
-    private let breadcrumbSpacing: Float = 1.5
+    private let breadcrumbSpacing: Float = 0.3
     /// A candidate drop within this distance (m) of an existing waypoint snaps to
     /// it instead — closing loops and joining crossing corridors automatically.
     private let breadcrumbSnapDistance: Float = 1.0
@@ -157,6 +161,7 @@ class AdminARManager: NSObject {
             session.status = "Wait for plane detection"
             return
         }
+        guard !showNamePrompt else { return }
 
         let location = recognizer.location(in: session.arView)
         guard let worldPos = session.raycastOnFloor(from: location) else {
@@ -179,22 +184,47 @@ class AdminARManager: NSObject {
     }
 
     private func handlePlaceTap(at worldPos: SIMD3<Float>) {
-        let label: String
-        switch selectedType {
-        case .location:
-            label = nextLabel.isEmpty
-                ? "Location \(graph.locationWaypoints.count + 1)"
-                : nextLabel
-        case .gateway:
-            label = nextLabel.isEmpty
-                ? "Gateway \(graph.gatewayWaypoints.count + 1)"
-                : nextLabel
-        case .anchor:
-            label = "A\(graph.anchorWaypoints.count + 1)"
+        if selectedType == .location || selectedType == .gateway {
+            let defaultLabel: String = switch selectedType {
+            case .location:
+                nextLabel.isEmpty ? "Location \(graph.locationWaypoints.count + 1)" : nextLabel
+            case .gateway:
+                nextLabel.isEmpty ? "Gateway \(graph.gatewayWaypoints.count + 1)" : nextLabel
+            case .anchor:
+                "A\(graph.anchorWaypoints.count + 1)"
+            }
+
+            pendingPlacePosition = worldPos
+            pendingPlaceType = selectedType
+            pendingDefaultLabel = defaultLabel
+            showNamePrompt = true
+            return
         }
 
+        placeWaypoint(at: worldPos, type: selectedType, label: "A\(graph.anchorWaypoints.count + 1)")
+    }
+
+    func confirmPlacePendingLocation(name: String) {
+        guard let pos = pendingPlacePosition else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = trimmed.isEmpty ? pendingDefaultLabel : trimmed
+
+        placeWaypoint(at: pos, type: pendingPlaceType, label: finalLabel)
+
+        pendingPlacePosition = nil
+        showNamePrompt = false
+        nextLabel = ""
+    }
+
+    func cancelPendingLocation() {
+        pendingPlacePosition = nil
+        showNamePrompt = false
+        session.status = "Placement cancelled"
+    }
+
+    func placeWaypoint(at worldPos: SIMD3<Float>, type: WaypointType, label: String) {
         let waypoint = Waypoint(
-            type: selectedType,
+            type: type,
             label: label,
             position: worldPos,
             zoneID: currentZone?.id
@@ -427,8 +457,8 @@ class AdminARManager: NSObject {
 
     // MARK: - Zone Management
 
-    func createZone(name: String) {
-        let zone = Zone(name: name)
+    func createZone(name: String, localizationMode: LocalizationMode = .worldMap) {
+        let zone = Zone(name: name, localizationMode: localizationMode)
         zoneManifest.addZone(zone)
         
         let zoneID = zone.id
@@ -445,17 +475,17 @@ class AdminARManager: NSObject {
 
     /// A new location must have a new authored coordinate frame and zone ID.
     /// Starting it in the current zone would mix waypoints from unrelated AR sessions.
-    func startNewLocation(name: String) {
+    func startNewLocation(name: String, localizationMode: LocalizationMode = .worldMap) {
         if isRecordingPath { stopPathRecording() }
         cancelEdgeSelection()
         if currentZone != nil { saveGraph() }
         pathRenderer.clearAll()
         session.removeAllMarkers()
-        let zone = Zone(name: name)
+        let zone = Zone(name: name, localizationMode: localizationMode)
         zoneManifest.addZone(zone)
         currentZone = zone
         session.activeZoneID = zone.id
-        session.skipWorldMap = false
+        session.skipWorldMap = (localizationMode == .imageAnchorOnly)
         session.ensureZoneDirectory(for: zone.id)
         graph = CampusGraph()
         saveManifest()
@@ -557,6 +587,18 @@ class AdminARManager: NSObject {
         saveManifest()
         if currentZone?.id == zoneID {
             currentZone = zone
+        }
+    }
+
+    func setLocalizationMode(_ mode: LocalizationMode, for zoneID: UUID) {
+        guard var zone = zoneManifest.zone(byID: zoneID) else { return }
+        zone.localizationMode = mode
+        zoneManifest.updateZone(zone)
+        saveManifest()
+        if currentZone?.id == zoneID {
+            currentZone = zone
+            session.skipWorldMap = (mode == .imageAnchorOnly)
+            session.status = "\(zone.name): set to \(mode == .imageAnchorOnly ? "Outdoor" : "Indoor")"
         }
     }
 

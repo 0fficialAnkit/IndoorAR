@@ -58,6 +58,8 @@ struct AdminMapperView: View {
 
     @State var newLocationName = ""
 
+    @State var locationNameInput = ""
+
     @State var showLinkZonesSheet = false
 
     @State var showImportConfirm = false
@@ -77,6 +79,8 @@ struct AdminMapperView: View {
     @State var isFocusedMode = false
 
     @State var screenMode: AdminScreenMode = .map
+
+    @AppStorage("showGPSDebugBadge") var showGPSDebugBadge = false
 
 
     // UI state shared by the separated UI extensions.
@@ -135,6 +139,19 @@ struct AdminMapperView: View {
 
                 Spacer(minLength: 0)
 
+            }
+
+            if showGPSDebugBadge {
+                VStack {
+                    HStack {
+                        GPSDebugBadge()
+                            .padding(.leading, 16)
+                            .padding(.top, 110)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .allowsHitTesting(false)
             }
 
         }
@@ -211,13 +228,25 @@ struct AdminMapperView: View {
 
             TextField("Zone name", text: $newZoneName)
 
-            Button("Create") {
+            Button("Create Indoor") {
 
                 let name = newZoneName.trimmingCharacters(in: .whitespacesAndNewlines)
 
                 guard !name.isEmpty else { return }
 
-                adminManager.createZone(name: name)
+                adminManager.createZone(name: name, localizationMode: .worldMap)
+
+                newZoneName = ""
+
+            }
+
+            Button("Create Outdoor") {
+
+                let name = newZoneName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                guard !name.isEmpty else { return }
+
+                adminManager.createZone(name: name, localizationMode: .imageAnchorOnly)
 
                 newZoneName = ""
 
@@ -231,7 +260,7 @@ struct AdminMapperView: View {
 
         } message: {
 
-            Text("Enter a name for the new zone.")
+            Text("Enter a name and select whether this zone is indoor (world map) or outdoor (marker bootstrap).")
 
         }
 
@@ -255,13 +284,25 @@ struct AdminMapperView: View {
 
             TextField("Location name", text: $newLocationName)
 
-            Button("Start Mapping") {
+            Button("Start Indoor") {
 
                 let name = newLocationName.trimmingCharacters(in: .whitespacesAndNewlines)
 
                 guard !name.isEmpty else { return }
 
-                adminManager.startNewLocation(name: name)
+                adminManager.startNewLocation(name: name, localizationMode: .worldMap)
+
+                newLocationName = ""
+
+            }
+
+            Button("Start Outdoor") {
+
+                let name = newLocationName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                guard !name.isEmpty else { return }
+
+                adminManager.startNewLocation(name: name, localizationMode: .imageAnchorOnly)
 
                 newLocationName = ""
 
@@ -271,7 +312,35 @@ struct AdminMapperView: View {
 
         } message: {
 
-            Text("Creates a separate zone and starts a fresh AR mapping session.")
+            Text("Creates a separate zone (indoor or outdoor) and starts a fresh AR mapping session.")
+
+        }
+
+        .alert(adminManager.pendingPlaceType == .gateway ? "Name Gateway" : "Name Location", isPresented: $adminManager.showNamePrompt) {
+
+            TextField(adminManager.pendingDefaultLabel.isEmpty ? "Location name" : adminManager.pendingDefaultLabel, text: $locationNameInput)
+
+            Button("Place") {
+
+                adminManager.confirmPlacePendingLocation(name: locationNameInput)
+
+                locationNameInput = ""
+
+            }
+
+            Button("Cancel", role: .cancel) {
+
+                adminManager.cancelPendingLocation()
+
+                locationNameInput = ""
+
+            }
+
+        } message: {
+
+            Text(adminManager.pendingDefaultLabel.isEmpty
+                 ? "Enter a name for this \(adminManager.pendingPlaceType.rawValue)."
+                 : "Enter a name, or leave blank to use '\(adminManager.pendingDefaultLabel)'.")
 
         }
 

@@ -34,13 +34,67 @@ extension AdminMapperView {
 
                                     .foregroundStyle(zone.id == adminManager.currentZone?.id ? .blue : .secondary)
 
-                                VStack(alignment: .leading) {
+                                VStack(alignment: .leading, spacing: 2) {
 
-                                    Text(zone.name)
+                                    HStack(spacing: 6) {
 
-                                        .font(.body)
+                                        Text(zone.name)
 
-                                        .foregroundStyle(.primary)
+                                            .font(.body)
+
+                                            .foregroundStyle(.primary)
+
+                                        if zone.localizationMode == .imageAnchorOnly {
+
+                                            HStack(spacing: 3) {
+
+                                                Image(systemName: "sun.max.fill")
+
+                                                    .font(.system(size: 8))
+
+                                                Text("Outdoor")
+
+                                                    .font(.system(size: 10, weight: .semibold))
+
+                                            }
+
+                                            .padding(.horizontal, 6)
+
+                                            .padding(.vertical, 2)
+
+                                            .background(Color.green.opacity(0.15))
+
+                                            .foregroundStyle(.green)
+
+                                            .clipShape(Capsule())
+
+                                        } else {
+
+                                            HStack(spacing: 3) {
+
+                                                Image(systemName: "building.2.fill")
+
+                                                    .font(.system(size: 8))
+
+                                                Text("Indoor")
+
+                                                    .font(.system(size: 10, weight: .regular))
+
+                                            }
+
+                                            .padding(.horizontal, 6)
+
+                                            .padding(.vertical, 2)
+
+                                            .background(Color.secondary.opacity(0.12))
+
+                                            .foregroundStyle(.secondary)
+
+                                            .clipShape(Capsule())
+
+                                        }
+
+                                    }
 
                                     Text("\(zone.referenceImageNames.count) reference images")
 
@@ -72,7 +126,89 @@ extension AdminMapperView {
 
                                 }
 
+                                Menu {
+
+                                    Button {
+
+                                        adminManager.setLocalizationMode(.worldMap, for: zone.id)
+
+                                    } label: {
+
+                                        Label("Indoor (World Map)", systemImage: zone.localizationMode == .worldMap ? "checkmark" : "building.2")
+
+                                    }
+
+                                    Button {
+
+                                        adminManager.setLocalizationMode(.imageAnchorOnly, for: zone.id)
+
+                                    } label: {
+
+                                        Label("Outdoor (Image Anchor)", systemImage: zone.localizationMode == .imageAnchorOnly ? "checkmark" : "sun.max")
+
+                                    }
+
+                                } label: {
+
+                                    Image(systemName: "ellipsis.circle")
+
+                                        .font(.system(size: 18))
+
+                                        .foregroundStyle(.secondary)
+
+                                        .padding(4)
+
+                                }
+
+                                .buttonStyle(.borderless)
+
                             }
+
+                        }
+
+                        .contextMenu {
+
+                            Button {
+
+                                let newMode: LocalizationMode = zone.localizationMode == .imageAnchorOnly ? .worldMap : .imageAnchorOnly
+
+                                adminManager.setLocalizationMode(newMode, for: zone.id)
+
+                            } label: {
+
+                                Label(
+
+                                    zone.localizationMode == .imageAnchorOnly ? "Switch to Indoor (World Map)" : "Switch to Outdoor (Image Anchor)",
+
+                                    systemImage: zone.localizationMode == .imageAnchorOnly ? "building.2" : "sun.max"
+
+                                )
+
+                            }
+
+                        }
+
+                        .swipeActions(edge: .leading) {
+
+                            Button {
+
+                                let newMode: LocalizationMode = zone.localizationMode == .imageAnchorOnly ? .worldMap : .imageAnchorOnly
+
+                                adminManager.setLocalizationMode(newMode, for: zone.id)
+
+                            } label: {
+
+                                Label(
+
+                                    zone.localizationMode == .imageAnchorOnly ? "Indoor" : "Outdoor",
+
+                                    systemImage: zone.localizationMode == .imageAnchorOnly ? "building.2.fill" : "sun.max.fill"
+
+                                )
+
+                            }
+
+                            .tint(zone.localizationMode == .imageAnchorOnly ? .blue : .green)
 
                         }
 

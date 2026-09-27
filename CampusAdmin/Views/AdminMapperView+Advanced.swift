@@ -89,6 +89,16 @@ extension AdminMapperView {
 
                 }
 
+                Section("GPS & Diagnostics") {
+
+                    Toggle(isOn: $showGPSDebugBadge) {
+
+                        Label("GPS Debug Overlay", systemImage: "location.north.line")
+
+                    }
+
+                }
+
                 Section("Data") {
 
                     Button(role: .destructive) {
